@@ -86,6 +86,14 @@ class ThreadlessPool:
         # FIXME: Instead of Any type must be the executor klass
         self._workers: List[Any] = []
         self._processes: List[multiprocessing.Process] = []
+        # 动态超时调整相关
+        import time
+        from ...common.constants import DEFAULT_TIMEOUT
+        self.current_timeout = getattr(flags, 'timeout', DEFAULT_TIMEOUT)
+        self.min_timeout = 5.0
+        self.max_timeout = 60.0
+        self.timeout_adjustment_factor = 0.1
+        self.last_timeout_adjustment = time.time()
 
     def __enter__(self) -> 'ThreadlessPool':
         self.setup()
