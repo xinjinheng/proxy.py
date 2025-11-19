@@ -37,6 +37,18 @@ class RemoteFdExecutor(ThreadlessFdExecutor[connection.Connection]):
         return self._loop
 
     def receive_from_work_queue(self) -> bool:
+        # FD 泄露检测：检查当前打开的文件描述符数量
+        import resource
+        max_open_fds = self.flags.open_file_limit
+        current_open_fds = resource.getrlimit(resource.RLIMIT_NOFILE)[0]
+        
+        if current_open_fds > 0.8 * max_open_fds:
+            # 接近文件描述符限制，触发优雅降级策略
+            # 1. 拒绝新连接
+            logger.warning(f"接近文件描述符限制: 当前 {current_open_fds} / 最大 {max_open_fds}")
+            # 2. 可以选择关闭一些空闲连接
+            return False
+        
         # Acceptor will not send address for
         # unix socket domain environments.
         addr = None

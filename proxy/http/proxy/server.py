@@ -21,6 +21,7 @@ import socket
 import logging
 import threading
 import subprocess
+import traceback
 from typing import Any, Dict, List, Union, Optional
 
 from .plugin import HttpProxyBasePlugin
@@ -142,6 +143,13 @@ class HttpProxyPlugin(HttpProtocolHandlerPlugin):
         self.pipeline_response: Optional[HttpParser] = None
 
         self.plugins: Dict[str, HttpProxyBasePlugin] = {}
+        # 分层超时配置
+        self.timeout_settings = {
+            'connect': getattr(self.flags, 'connect_timeout', 5.0),
+            'read': getattr(self.flags, 'timeout', 30.0),
+            'write': getattr(self.flags, 'timeout', 30.0),
+            'plugin': getattr(self.flags, 'timeout', 30.0),
+        }
         if b'HttpProxyBasePlugin' in self.flags.plugins:
             for klass in self.flags.plugins[b'HttpProxyBasePlugin']:
                 instance: HttpProxyBasePlugin = klass(
@@ -160,44 +168,72 @@ class HttpProxyPlugin(HttpProtocolHandlerPlugin):
     async def get_descriptors(self) -> Descriptors:
         r: List[int] = []
         w: List[int] = []
+        # 空指针防护：检查self.upstream及其属性
         if (
-            self.upstream and
+            self.upstream is not None and
             not self.upstream.closed and
-            self.upstream.connection
+            self.upstream.connection is not None
         ):
-            r.append(self.upstream.connection.fileno())
+            try:
+                fileno = self.upstream.connection.fileno()
+                r.append(fileno)
+            except (AttributeError, OSError):
+                # 处理connection对象可能的异常情况
+                pass
         if (
-            self.upstream and
+            self.upstream is not None and
             not self.upstream.closed and
             self.upstream.has_buffer() and
-            self.upstream.connection
+            self.upstream.connection is not None
         ):
-            w.append(self.upstream.connection.fileno())
+            try:
+                fileno = self.upstream.connection.fileno()
+                w.append(fileno)
+            except (AttributeError, OSError):
+                # 处理connection对象可能的异常情况
+                pass
         # TODO(abhinavsingh): We need to keep a mapping of plugin and
         # descriptors registered by them, so that within write/read blocks
         # we can invoke the right plugin callbacks.
+        # 空指针防护：检查plugins字典
         for plugin in self.plugins.values():
-            plugin_read_desc, plugin_write_desc = await plugin.get_descriptors()
-            r.extend(plugin_read_desc)
-            w.extend(plugin_write_desc)
+            try:
+                plugin_read_desc, plugin_write_desc = await plugin.get_descriptors()
+                r.extend(plugin_read_desc)
+                w.extend(plugin_write_desc)
+            except (AttributeError, OSError) as e:
+                logger.warning(f"Plugin {plugin.name()} get_descriptors failed: {e}")
         return r, w
 
     async def write_to_descriptors(self, w: Writables) -> bool:
+        upstream_ready = False
+        upstream_fileno = None
+        # 空指针防护：检查self.upstream及其属性
         if (
-            self.upstream
-            and not self.upstream.closed
-            and self.upstream.connection.fileno() not in w
-        ) or not self.upstream:
+            self.upstream is not None and
+            not self.upstream.closed and
+            self.upstream.connection is not None
+        ):
+            try:
+                upstream_fileno = self.upstream.connection.fileno()
+                upstream_ready = upstream_fileno in w
+            except (AttributeError, OSError):
+                upstream_fileno = None
+                upstream_ready = False
+        
+        if not upstream_ready:
             # Currently, we just call write/read block of each plugins.  It is
             # plugins responsibility to ignore this callback, if passed descriptors
             # doesn't contain the descriptor they registered.
+            # 空指针防护：检查plugins字典
             for plugin in self.plugins.values():
-                teardown = await plugin.write_to_descriptors(w)
-                if teardown:
-                    return True
-        elif self.upstream and not self.upstream.closed and \
-                self.upstream.has_buffer() and \
-                self.upstream.connection.fileno() in w:
+                try:
+                    teardown = await plugin.write_to_descriptors(w)
+                    if teardown:
+                        return True
+                except (AttributeError, OSError) as e:
+                    logger.warning(f"Plugin {plugin.name()} write_to_descriptors failed: {e}")
+        elif upstream_ready and self.upstream is not None and not self.upstream.closed and self.upstream.has_buffer():
             logger.debug('Server is write ready, flushing...')
             try:
                 self.upstream.flush(self.flags.max_sendbuf_size)
@@ -219,21 +255,34 @@ class HttpProxyPlugin(HttpProtocolHandlerPlugin):
         return False
 
     async def read_from_descriptors(self, r: Readables) -> bool:
+        upstream_ready = False
+        upstream_fileno = None
+        # 空指针防护：检查self.upstream及其属性
         if (
-            self.upstream
-            and not self.upstream.closed
-            and self.upstream.connection.fileno() not in r
-        ) or not self.upstream:
+            self.upstream is not None and
+            not self.upstream.closed and
+            self.upstream.connection is not None
+        ):
+            try:
+                upstream_fileno = self.upstream.connection.fileno()
+                upstream_ready = upstream_fileno in r
+            except (AttributeError, OSError):
+                upstream_fileno = None
+                upstream_ready = False
+        
+        if not upstream_ready:
             # Currently, we just call write/read block of each plugins.  It is
             # plugins responsibility to ignore this callback, if passed descriptors
             # doesn't contain the descriptor they registered for.
+            # 空指针防护：检查plugins字典
             for plugin in self.plugins.values():
-                teardown = await plugin.read_from_descriptors(r)
-                if teardown:
-                    return True
-        elif self.upstream \
-                and not self.upstream.closed \
-                and self.upstream.connection.fileno() in r:
+                try:
+                    teardown = await plugin.read_from_descriptors(r)
+                    if teardown:
+                        return True
+                except (AttributeError, OSError) as e:
+                    logger.warning(f"Plugin {plugin.name()} read_from_descriptors failed: {e}")
+        elif upstream_ready and self.upstream is not None and not self.upstream.closed:
             logger.debug('Server is read ready, receiving...')
             try:
                 raw = self.upstream.recv(self.flags.server_recvbuf_size)
@@ -297,8 +346,8 @@ class HttpProxyPlugin(HttpProtocolHandlerPlugin):
         context = {
             'client_ip': None if not self.client.addr else self.client.addr[0],
             'client_port': None if not self.client.addr else self.client.addr[1],
-            'server_host': text_(self.upstream.addr[0] if self.upstream else None),
-            'server_port': text_(self.upstream.addr[1] if self.upstream else None),
+            'server_host': text_(self.upstream.addr[0] if self.upstream is not None else None),
+            'server_port': text_(self.upstream.addr[1] if self.upstream is not None else None),
             'connection_time_ms': '%.2f' % ((time.time() - self.start_time) * 1000),
             # Request
             'request_method': text_(self.request.method),
@@ -385,6 +434,33 @@ class HttpProxyPlugin(HttpProtocolHandlerPlugin):
                 'Closed server connection, has buffer %s' %
                 self.upstream.has_buffer(),
             )
+        except Exception as e:
+            logger.error("Error handling client connection close: %s" % e, exc_info=True)
+            # 发布异常事件
+            if hasattr(self, 'flags') and self.flags.enable_events and hasattr(self, 'event_queue') and self.event_queue:
+                event_payload = {
+                    'exception_type': type(e).__name__,
+                    'exception_message': str(e),
+                    'stack_trace': traceback.format_exc()
+                }
+                # 添加客户端信息
+                if hasattr(self, 'client') and self.client and hasattr(self.client, 'addr'):
+                    event_payload['client_ip'] = self.client.addr[0] if self.client.addr else 'unknown'
+                    event_payload['client_port'] = self.client.addr[1] if self.client.addr else 'unknown'
+                # 添加请求信息
+                if hasattr(self, 'request') and self.request:
+                    event_payload['request_url'] = text_(self.request.path) if self.request.is_https_tunnel else ('http://%s:%d%s' % (text_(self.request.host), self.request.port, text_(self.request.path)))
+                    event_payload['request_method'] = text_(self.request.method)
+                # 添加连接时长
+                if hasattr(self, 'start_time'):
+                    event_payload['connection_duration'] = time.time() - self.start_time
+                # 发布事件
+                self.event_queue.publish(
+                    request_id=self.uid,
+                    event_name=eventNames.EXCEPTION_OCCURRED,
+                    event_payload=event_payload,
+                    publisher_id=self.__class__.__qualname__
+                )
 
     def access_log(self, log_attrs: Dict[str, Any]) -> None:
         access_log_format = DEFAULT_HTTPS_PROXY_ACCESS_LOG_FORMAT
@@ -589,6 +665,8 @@ class HttpProxyPlugin(HttpProtocolHandlerPlugin):
                     created, self.upstream = True, TcpServerConnection(
                         text_(host), port,
                     )
+                    # 设置连接超时
+                    self.upstream.connection.settimeout(self.timeout_settings['connect'])
                     # Connect with overridden upstream IP and source address
                     # if any of the plugin returned a non-null value.
                     self.upstream.connect(
@@ -596,6 +674,7 @@ class HttpProxyPlugin(HttpProtocolHandlerPlugin):
                             upstream_ip, port,
                         ), source_address=source_addr,
                     )
+                    # 连接后恢复为非阻塞模式
                     self.upstream.connection.setblocking(False)
                 if not created:
                     # NOTE: Acquired connection might be in an unusable state.

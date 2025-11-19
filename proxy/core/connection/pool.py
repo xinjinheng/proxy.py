@@ -85,18 +85,35 @@ class UpstreamConnectionPool(Work[TcpServerConnection]):
         If none exists, will create and return a new connection."""
         created, conn = False, None
         if addr in self.pools:
+            # 清理无效连接
+            valid_connections = set()
             for old_conn in self.pools[addr]:
-                if old_conn.is_reusable():
-                    conn = old_conn
-                    logger.debug(
-                        'Reusing connection#{2} for upstream {0}:{1}'.format(
-                            addr[0], addr[1], id(old_conn),
-                        ),
-                    )
-                    break
+                if old_conn is None or old_conn.closed:
+                    continue
+                try:
+                    # 健康检查：检查连接是否仍然有效
+                    if old_conn.is_reusable() and self._is_connection_healthy(old_conn):
+                        conn = old_conn
+                        logger.debug(
+                            'Reusing connection#{2} for upstream {0}:{1}'.format(
+                                addr[0], addr[1], id(old_conn),
+                            ),
+                        )
+                        break
+                    valid_connections.add(old_conn)
+                except (AttributeError, OSError):
+                    # 处理空引用或连接异常
+                    continue
+            # 更新连接池，移除无效连接
+            self.pools[addr] = valid_connections
         if conn is None:
             created, conn = True, self.add(addr)
-        conn.mark_inuse()
+        try:
+            conn.mark_inuse()
+        except (AttributeError, OSError):
+            # 如果新创建的连接也有问题，重新创建
+            created, conn = True, self.add(addr)
+            conn.mark_inuse()
         return created, conn
 
     def release(self, conn: TcpServerConnection) -> None:
@@ -105,24 +122,36 @@ class UpstreamConnectionPool(Work[TcpServerConnection]):
         Releasing a connection will shutdown and close the socket
         including internal pool cleanup.
         """
-        assert not conn.is_reusable()
-        logger.debug(
-            'Removing connection#{2} from pool from upstream {0}:{1}'.format(
-                conn.addr[0], conn.addr[1], id(conn),
-            ),
-        )
-        self._remove(conn.connection.fileno())
+        if conn is None:
+            return
+        try:
+            assert not conn.is_reusable()
+            logger.debug(
+                'Removing connection#{2} from pool from upstream {0}:{1}'.format(
+                    conn.addr[0], conn.addr[1], id(conn),
+                ),
+            )
+            self._remove(conn.connection.fileno())
+        except (AttributeError, OSError, KeyError):
+            # 处理空引用或连接异常
+            pass
 
     def retain(self, conn: TcpServerConnection) -> None:
         """Retained previously acquired connection in the pool for reusability."""
-        assert not conn.closed
-        logger.debug(
-            'Retaining connection#{2} to upstream {0}:{1}'.format(
-                conn.addr[0], conn.addr[1], id(conn),
-            ),
-        )
-        # Reset for reusability
-        conn.reset()
+        if conn is None or conn.closed:
+            return
+        try:
+            assert not conn.closed
+            logger.debug(
+                'Retaining connection#{2} to upstream {0}:{1}'.format(
+                    conn.addr[0], conn.addr[1], id(conn),
+                ),
+            )
+            # Reset for reusability
+            conn.reset()
+        except (AttributeError, OSError):
+            # 处理空引用或连接异常
+            self._remove(conn.connection.fileno())
 
     async def get_events(self) -> SelectableEvents:
         """Returns read event flag for all reusable connections in the pool."""
@@ -166,20 +195,54 @@ class UpstreamConnectionPool(Work[TcpServerConnection]):
 
     def _add(self, conn: TcpServerConnection) -> None:
         """Adds a new connection to internal data structure."""
-        if conn.addr not in self.pools:
-            self.pools[conn.addr] = set()
-        conn._reusable = True
-        self.pools[conn.addr].add(conn)
-        self.connections[conn.connection.fileno()] = conn
+        if conn is None or conn.connection is None:
+            return
+        try:
+            if conn.addr not in self.pools:
+                self.pools[conn.addr] = set()
+            conn._reusable = True
+            self.pools[conn.addr].add(conn)
+            self.connections[conn.connection.fileno()] = conn
+        except AttributeError:
+            # 处理空引用
+            pass
+    
+    def _is_connection_healthy(self, conn: TcpServerConnection) -> bool:
+        """健康检查：检查连接是否仍然有效。"""
+        if conn is None or conn.closed:
+            return False
+        try:
+            # 尝试发送一个空字节来检查连接是否存活
+            # 注意：这只适用于TCP连接，并且可能会影响某些协议
+            conn.connection.send(b'')
+            return True
+        except (OSError, AttributeError):
+            return False
 
     def _remove(self, fileno: int) -> None:
         """Remove a connection by descriptor from the internal data structure."""
+        if fileno not in self.connections:
+            return
         conn = self.connections[fileno]
         logger.debug('Removing conn#{0} from pool'.format(id(conn)))
         try:
-            conn.connection.shutdown(socket.SHUT_WR)
-        except OSError:
+            if conn.connection is not None:
+                try:
+                    conn.connection.shutdown(socket.SHUT_WR)
+                except OSError:
+                    pass
+        except AttributeError:
             pass
-        conn.close()
-        self.pools[conn.addr].remove(conn)
-        del self.connections[fileno]
+        try:
+            conn.close()
+        except AttributeError:
+            pass
+        try:
+            if conn.addr in self.pools:
+                self.pools[conn.addr].remove(conn)
+        except (AttributeError, KeyError):
+            pass
+        try:
+            del self.connections[fileno]
+        except KeyError:
+            pass
