@@ -181,6 +181,17 @@ def get_ext_config(
     return config
 
 
+def retry_io_operation(operation, max_retries=3, delay=0.1):
+    """重试IO操作的辅助函数"""
+    for i in range(max_retries):
+        try:
+            return operation()
+        except IOError as e:
+            if i == max_retries - 1:
+                raise
+            time.sleep(delay)
+            delay *= 2  # 指数退避
+
 @contextlib.contextmanager
 def ext_file(
         alt_subj_names: Optional[List[str]] = None,
@@ -188,15 +199,29 @@ def ext_file(
 ) -> Generator[str, None, None]:
     # Write config to temp file
     config_path = os.path.join(tempfile.gettempdir(), uuid.uuid4().hex)
-    with open(config_path, 'wb') as cnf:
-        cnf.write(
-            get_ext_config(alt_subj_names, extended_key_usage),
-        )
+    
+    def write_config():
+        with open(config_path, 'wb') as cnf:
+            cnf.write(
+                get_ext_config(alt_subj_names, extended_key_usage),
+            )
+    
+    try:
+        retry_io_operation(write_config)
+    except IOError as e:
+        logger.error('Failed to write config file %s: %s' % (config_path, str(e)))
+        raise
 
     yield config_path
 
     # Delete temp file
-    os.remove(config_path)
+    def delete_config():
+        os.remove(config_path)
+    
+    try:
+        retry_io_operation(delete_config)
+    except IOError as e:
+        logger.warning('Failed to delete temp config file %s: %s' % (config_path, str(e)))
 
 
 @contextlib.contextmanager
@@ -217,13 +242,27 @@ def ssl_config(
 
     # Write config to temp file
     config_path = os.path.join(tempfile.gettempdir(), uuid.uuid4().hex)
-    with open(config_path, 'wb') as cnf:
-        cnf.write(config)
+    
+    def write_config():
+        with open(config_path, 'wb') as cnf:
+            cnf.write(config)
+    
+    try:
+        retry_io_operation(write_config)
+    except IOError as e:
+        logger.error('Failed to write SSL config file %s: %s' % (config_path, str(e)))
+        raise
 
     yield config_path, has_extension
 
     # Delete temp file
-    os.remove(config_path)
+    def delete_config():
+        os.remove(config_path)
+    
+    try:
+        retry_io_operation(delete_config)
+    except IOError as e:
+        logger.warning('Failed to delete temp SSL config file %s: %s' % (config_path, str(e)))
 
 
 def run_openssl_command(command: List[str], timeout: int) -> bool:

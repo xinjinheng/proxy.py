@@ -62,7 +62,7 @@ class AcceptorPool:
     """
 
     def __init__(
-            self,
+            self, 
             flags: argparse.Namespace,
             listeners: ListenerPool,
             executor_queues: List[connection.Connection],
@@ -86,6 +86,10 @@ class AcceptorPool:
         # Internals
         self.lock = multiprocessing.Lock()
         # self.semaphore = multiprocessing.Semaphore(0)
+        # Health check and auto-restart
+        self.health_check_interval = getattr(flags, 'health_check_interval', 10)
+        self.max_restart_attempts = getattr(flags, 'max_restart_attempts', 3)
+        self.restart_attempts: List[int] = [0] * flags.num_acceptors
 
     def __enter__(self) -> 'AcceptorPool':
         self.setup()
@@ -93,6 +97,62 @@ class AcceptorPool:
 
     def __exit__(self, *args: Any) -> None:
         self.shutdown()
+
+    def health_check(self) -> None:
+        """Perform health check on all acceptor processes and restart any that have crashed."""
+        for i in range(len(self.acceptors)):
+            if not self.acceptors[i].is_alive():
+                logger.error('Acceptor#%d has crashed. Restarting...' % i)
+                if self.restart_attempts[i] < self.max_restart_attempts:
+                    self.restart_attempts[i] += 1
+                    try:
+                        # Clean up old process and queue
+                        self.acceptors[i].join(timeout=1)
+                        if self.acceptors[i].is_alive():
+                            self.acceptors[i].terminate()
+                            self.acceptors[i].join(timeout=1)
+                        self.fd_queues[i].close()
+                        
+                        # Start new acceptor
+                        work_queue = multiprocessing.Pipe()
+                        acceptor = Acceptor(
+                            idd=i,
+                            fd_queue=work_queue[1],
+                            flags=self.flags,
+                            lock=self.lock,
+                            event_queue=self.event_queue,
+                            executor_queues=self.executor_queues,
+                            executor_pids=self.executor_pids,
+                            executor_locks=self.executor_locks,
+                        )
+                        acceptor.start()
+                        logger.debug(
+                            'Restarted acceptor#%d process %d',
+                            i,
+                            acceptor.pid,
+                        )
+                        
+                        # Update acceptor and queue lists
+                        self.acceptors[i] = acceptor
+                        self.fd_queues[i] = work_queue[0]
+                        
+                        # Resend file descriptors to the restarted acceptor
+                        self.fd_queues[i].send(len(self.listeners.pool))
+                        for listener in self.listeners.pool:
+                            fd = listener.fileno()
+                            assert fd is not None
+                            send_handle(
+                                self.fd_queues[i],
+                                fd,
+                                self.acceptors[i].pid,
+                            )
+                        self.fd_queues[i].close()
+                        
+                        logger.info('Acceptor#%d has been successfully restarted' % i)
+                    except Exception as e:
+                        logger.error('Failed to restart acceptor#%d: %s' % (i, str(e)))
+                else:
+                    logger.error('Max restart attempts exceeded for acceptor#%d. Giving up.' % i)
 
     def setup(self) -> None:
         """Setup acceptors."""

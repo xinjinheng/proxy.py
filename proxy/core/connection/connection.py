@@ -66,8 +66,13 @@ class TcpConnection(ABC):
         return memoryview(data)
 
     def close(self) -> bool:
-        if not self.closed and self.connection:
-            self.connection.close()
+        if not self.closed:
+            conn = self.connection
+            if conn:
+                try:
+                    conn.close()
+                except Exception as e:
+                    logger.error('Error closing connection: %s' % str(e))
             self.closed = True
         return self.closed
 

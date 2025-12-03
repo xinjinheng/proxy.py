@@ -455,3 +455,19 @@ class FlagParser:
 
 
 flags = FlagParser()
+
+# Health check and auto-restart flags
+flags.add_argument(
+    '--health-check-interval',
+    type=int,
+    default=10,
+    help='Interval in seconds between health checks of acceptor and worker processes',
+)
+
+flags.add_argument(
+    '--max-restart-attempts',
+    type=int,
+    default=3,
+    help='Maximum number of restart attempts for crashed acceptor or worker processes',
+)
+
