@@ -14,6 +14,7 @@ import logging
 import argparse
 import selectors
 import multiprocessing
+import traceback
 from abc import ABC, abstractmethod
 from typing import (
     TYPE_CHECKING, Any, Set, Dict, List, Tuple, Generic, TypeVar, Optional,
@@ -27,6 +28,7 @@ from ...common.constants import (
     DEFAULT_WAIT_FOR_TASKS_TIMEOUT, DEFAULT_SELECTOR_SELECT_TIMEOUT,
     DEFAULT_INACTIVE_CONN_CLEANUP_TIMEOUT,
 )
+from ...common.exception_monitor import record_exception
 
 
 if TYPE_CHECKING:   # pragma: no cover
@@ -160,102 +162,156 @@ class Threadless(ABC, Generic[T]):
 
     async def _update_work_events(self, work_id: int) -> None:
         assert self.selector is not None
-        worker_events = await self.works[work_id].get_events()
-        # NOTE: Current assumption is that multiple works will not
-        # be interested in the same fd.  Descriptors of interests
-        # returned by work must be unique.
-        #
-        # TODO: Ideally we must diff and unregister socks not
-        # returned of interest within current _select_events call
-        # but exists in the registered_socks_by_work_ids registry.
-        for fileno in worker_events:
-            if work_id not in self.registered_events_by_work_ids:
-                self.registered_events_by_work_ids[work_id] = {}
-            mask = worker_events[fileno]
-            if fileno in self.registered_events_by_work_ids[work_id]:
-                oldmask = self.registered_events_by_work_ids[work_id][fileno]
-                if mask != oldmask:
-                    self.selector.modify(
-                        fileno, events=mask,
-                        data=work_id,
-                    )
+        try:
+            worker_events = await self.works[work_id].get_events()
+            # NOTE: Current assumption is that multiple works will not
+            # be interested in the same fd.  Descriptors of interests
+            # returned by work must be unique.
+            #
+            # TODO: Ideally we must diff and unregister socks not
+            # returned of interest within current _select_events call
+            # but exists in the registered_socks_by_work_ids registry.
+            for fileno in worker_events:
+                if work_id not in self.registered_events_by_work_ids:
+                    self.registered_events_by_work_ids[work_id] = {}
+                mask = worker_events[fileno]
+                if fileno in self.registered_events_by_work_ids[work_id]:
+                    oldmask = self.registered_events_by_work_ids[work_id][fileno]
+                    if mask != oldmask:
+                        self.selector.modify(
+                            fileno, events=mask,
+                            data=work_id,
+                        )
+                        self.registered_events_by_work_ids[work_id][fileno] = mask
+                        logger.debug(
+                            'fd#{0} modified for mask#{1} by work#{2}'.format(
+                                fileno, mask, work_id,
+                            ),
+                        )
+                elif fileno in self._upstream_conn_filenos:
+                    # Descriptor offered by work, but is already registered by connection pool
+                    # Most likely because work has acquired a reusable connection.
+                    self.selector.modify(fileno, events=mask, data=work_id)
                     self.registered_events_by_work_ids[work_id][fileno] = mask
+                    self._upstream_conn_filenos.remove(fileno)
                     logger.debug(
-                        'fd#{0} modified for mask#{1} by work#{2}'.format(
+                        'fd#{0} borrowed with mask#{1} by work#{2}'.format(
                             fileno, mask, work_id,
                         ),
                     )
-                # else:
-                #     logger.info(
-                #         'fd#{0} by work#{1} not modified'.format(fileno, work_id))
-            elif fileno in self._upstream_conn_filenos:
-                # Descriptor offered by work, but is already registered by connection pool
-                # Most likely because work has acquired a reusable connection.
-                self.selector.modify(fileno, events=mask, data=work_id)
-                self.registered_events_by_work_ids[work_id][fileno] = mask
-                self._upstream_conn_filenos.remove(fileno)
-                logger.debug(
-                    'fd#{0} borrowed with mask#{1} by work#{2}'.format(
-                        fileno, mask, work_id,
-                    ),
-                )
-            # Can throw ValueError: Invalid file descriptor: -1
-            #
-            # A guard within Work classes may not help here due to
-            # asynchronous nature.  Hence, threadless will handle
-            # ValueError exceptions raised by selector.register
-            # for invalid fd.
-            #
-            # TODO: Also remove offending work from pool to avoid spin loop.
-            elif fileno != -1:
-                try:
-                    self.selector.register(fileno, events=mask, data=work_id)
-                    self.registered_events_by_work_ids[work_id][fileno] = mask
-                    logger.debug(
-                        'fd#{0} registered for mask#{1} by work#{2}'.format(
-                            fileno,
-                            mask,
-                            work_id,
-                        ),
-                    )
-                except KeyError as exc:
-                    logger.warning(
-                        'KeyError when trying to register fd#{0}'.format(fileno),
-                        exc_info=exc,
-                    )
+                # Can throw ValueError: Invalid file descriptor: -1
+                #
+                # A guard within Work classes may not help here due to
+                # asynchronous nature.  Hence, threadless will handle
+                # ValueError exceptions raised by selector.register
+                # for invalid fd.
+                elif fileno != -1:
+                    try:
+                        self.selector.register(fileno, events=mask, data=work_id)
+                        self.registered_events_by_work_ids[work_id][fileno] = mask
+                        logger.debug(
+                            'fd#{0} registered for mask#{1} by work#{2}'.format(
+                                fileno,
+                                mask,
+                                work_id,
+                            ),
+                        )
+                    except KeyError as exc:
+                        logger.warning(
+                            'KeyError when trying to register fd#{0}'.format(fileno),
+                            exc_info=exc,
+                        )
+                    except ValueError as exc:
+                        logger.warning(
+                            'ValueError when trying to register fd#{0}: {1}'.format(fileno, str(exc)),
+                            exc_info=exc,
+                        )
+                        # 清理无效的工作
+                        self._cleanup(work_id)
+                    except Exception as exc:
+                        logger.error(
+                            'Unexpected error when registering fd#{0} for work#{1}: {2}'.format(fileno, work_id, str(exc)),
+                            exc_info=exc,
+                        )
+                        record_exception('threadless_register_fd_error', {
+                            'error': str(exc),
+                            'traceback': traceback.format_exc(),
+                            'fileno': fileno,
+                            'work_id': work_id
+                        })
+                        # 清理有问题的工作
+                        self._cleanup(work_id)
+        except Exception as e:
+            logger.error('Error updating work events for work#{0}: {1}'.format(work_id, str(e)))
+            logger.debug('Exception details: %s', traceback.format_exc())
+            record_exception('threadless_update_work_events_error', {
+                'error': str(e),
+                'traceback': traceback.format_exc(),
+                'work_id': work_id
+            })
+            # 清理有问题的工作
+            self._cleanup(work_id)
 
     async def _update_conn_pool_events(self) -> None:
         if not self._upstream_conn_pool:
             return
         assert self.selector is not None
-        new_conn_pool_events = await self._upstream_conn_pool.get_events()
-        old_conn_pool_filenos = self._upstream_conn_filenos.copy()
-        self._upstream_conn_filenos.clear()
-        new_conn_pool_filenos = set(new_conn_pool_events.keys())
-        new_conn_pool_filenos.difference_update(old_conn_pool_filenos)
-        for fileno in new_conn_pool_filenos:
-            self.selector.register(
-                fileno,
-                events=new_conn_pool_events[fileno],
-                data=0,
-            )
-            self._upstream_conn_filenos.add(fileno)
-        old_conn_pool_filenos.difference_update(self._upstream_conn_filenos)
-        for fileno in old_conn_pool_filenos:
-            self.selector.unregister(fileno)
+        try:
+            new_conn_pool_events = await self._upstream_conn_pool.get_events()
+            old_conn_pool_filenos = self._upstream_conn_filenos.copy()
+            self._upstream_conn_filenos.clear()
+            new_conn_pool_filenos = set(new_conn_pool_events.keys())
+            new_conn_pool_filenos.difference_update(old_conn_pool_filenos)
+            for fileno in new_conn_pool_filenos:
+                try:
+                    self.selector.register(
+                        fileno,
+                        events=new_conn_pool_events[fileno],
+                        data=0,
+                    )
+                    self._upstream_conn_filenos.add(fileno)
+                except Exception as e:
+                    logger.error('Error registering connection pool fd#{0}: {1}'.format(fileno, str(e)))
+                    logger.debug('Exception details: %s', traceback.format_exc())
+                    record_exception('threadless_conn_pool_register_error', {
+                        'error': str(e),
+                        'traceback': traceback.format_exc(),
+                        'fileno': fileno
+                    })
+            old_conn_pool_filenos.difference_update(self._upstream_conn_filenos)
+            for fileno in old_conn_pool_filenos:
+                try:
+                    self.selector.unregister(fileno)
+                except Exception as e:
+                    logger.warning('Error unregistering connection pool fd#{0}: {1}'.format(fileno, str(e)))
+        except Exception as e:
+            logger.error('Error updating connection pool events: {1}'.format(str(e)))
+            logger.debug('Exception details: %s', traceback.format_exc())
+            record_exception('threadless_update_conn_pool_events_error', {
+                'error': str(e),
+                'traceback': traceback.format_exc()
+            })
 
     async def _update_selector(self) -> None:
         assert self.selector is not None
-        unfinished_work_ids = set()
-        for task in self.unfinished:
-            unfinished_work_ids.add(task._work_id)   # type: ignore
-        for work_id in self.works:
-            # We don't want to invoke work objects which haven't
-            # yet finished their previous task
-            if work_id in unfinished_work_ids:
-                continue
-            await self._update_work_events(work_id)
-        await self._update_conn_pool_events()
+        try:
+            unfinished_work_ids = set()
+            for task in self.unfinished:
+                unfinished_work_ids.add(task._work_id)   # type: ignore
+            for work_id in list(self.works.keys()):  # 使用list()防止迭代时修改
+                # We don't want to invoke work objects which haven't
+                # yet finished their previous task
+                if work_id in unfinished_work_ids:
+                    continue
+                await self._update_work_events(work_id)
+            await self._update_conn_pool_events()
+        except Exception as e:
+            logger.error('Error updating selector: {1}'.format(str(e)))
+            logger.debug('Exception details: %s', traceback.format_exc())
+            record_exception('threadless_update_selector_error', {
+                'error': str(e),
+                'traceback': traceback.format_exc()
+            })
 
     async def _selected_events(self) -> Tuple[
             Dict[int, Tuple[Readables, Writables]],
@@ -275,34 +331,44 @@ class Threadless(ABC, Generic[T]):
         returns a valid fd.
         """
         assert self.selector is not None
-        await self._update_selector()
-        # Keys are work_id and values are 2-tuple indicating
-        # readables & writables that work_id is interested in
-        # and are ready for IO.
-        work_by_ids: Dict[int, Tuple[Readables, Writables]] = {}
-        new_work_available = False
-        wqfileno = self.work_queue_fileno()
-        if wqfileno is None:
-            # When ``work_queue_fileno`` returns None,
-            # always return True for the boolean value.
-            new_work_available = True
-
-        events = self.selector.select(
-            timeout=DEFAULT_SELECTOR_SELECT_TIMEOUT,
-        )
-
-        for key, mask in events:
-            if not new_work_available and wqfileno is not None and key.fileobj == wqfileno:
-                assert mask & selectors.EVENT_READ
+        try:
+            await self._update_selector()
+            # Keys are work_id and values are 2-tuple indicating
+            # readables & writables that work_id is interested in
+            # and are ready for IO.
+            work_by_ids: Dict[int, Tuple[Readables, Writables]] = {}
+            new_work_available = False
+            wqfileno = self.work_queue_fileno()
+            if wqfileno is None:
+                # When ``work_queue_fileno`` returns None,
+                # always return True for the boolean value.
                 new_work_available = True
-                continue
-            if key.data not in work_by_ids:
-                work_by_ids[key.data] = ([], [])
-            if mask & selectors.EVENT_READ:
-                work_by_ids[key.data][0].append(key.fd)
-            if mask & selectors.EVENT_WRITE:
-                work_by_ids[key.data][1].append(key.fd)
-        return (work_by_ids, new_work_available)
+
+            events = self.selector.select(
+                timeout=DEFAULT_SELECTOR_SELECT_TIMEOUT,
+            )
+
+            for key, mask in events:
+                if not new_work_available and wqfileno is not None and key.fileobj == wqfileno:
+                    assert mask & selectors.EVENT_READ
+                    new_work_available = True
+                    continue
+                if key.data not in work_by_ids:
+                    work_by_ids[key.data] = ([], [])
+                if mask & selectors.EVENT_READ:
+                    work_by_ids[key.data][0].append(key.fd)
+                if mask & selectors.EVENT_WRITE:
+                    work_by_ids[key.data][1].append(key.fd)
+            return (work_by_ids, new_work_available)
+        except Exception as e:
+            logger.error('Error in _selected_events: {1}'.format(str(e)))
+            logger.debug('Exception details: %s', traceback.format_exc())
+            record_exception('threadless_selected_events_error', {
+                'error': str(e),
+                'traceback': traceback.format_exc()
+            })
+            # 返回空结果，避免整个循环崩溃
+            return ({}, False)
 
     async def _wait_for_tasks(self) -> Set['asyncio.Task[bool]']:
         finished, self.unfinished = await asyncio.wait(
@@ -313,37 +379,78 @@ class Threadless(ABC, Generic[T]):
         return finished     # noqa: WPS331
 
     def _cleanup_inactive(self) -> None:
-        inactive_works: List[int] = []
-        for work_id in self.works:
-            if self.works[work_id].is_inactive():
-                inactive_works.append(work_id)
-        for work_id in inactive_works:
-            self._cleanup(work_id)
+        try:
+            inactive_works: List[int] = []
+            for work_id in list(self.works.keys()):  # 使用list()防止迭代时修改
+                try:
+                    if self.works[work_id].is_inactive():
+                        inactive_works.append(work_id)
+                except Exception as e:
+                    logger.error('Error checking if work#{0} is inactive: {1}'.format(work_id, str(e)))
+                    logger.debug('Exception details: %s', traceback.format_exc())
+                    record_exception('threadless_check_inactive_error', {
+                        'error': str(e),
+                        'traceback': traceback.format_exc(),
+                        'work_id': work_id
+                    })
+                    # 标记为需要清理
+                    inactive_works.append(work_id)
+            for work_id in inactive_works:
+                self._cleanup(work_id)
+        except Exception as e:
+            logger.error('Error cleaning up inactive works: {1}'.format(str(e)))
+            logger.debug('Exception details: %s', traceback.format_exc())
+            record_exception('threadless_cleanup_inactive_error', {
+                'error': str(e),
+                'traceback': traceback.format_exc()
+            })
 
     # TODO: HttpProtocolHandler.shutdown can call flush which may block
     def _cleanup(self, work_id: int) -> None:
-        if work_id in self.registered_events_by_work_ids:
-            assert self.selector
-            for fileno in self.registered_events_by_work_ids[work_id]:
-                logger.debug(
-                    'fd#{0} unregistered by work#{1}'.format(
-                        fileno, work_id,
-                    ),
-                )
-                self.selector.unregister(fileno)
-            self.registered_events_by_work_ids[work_id].clear()
-            del self.registered_events_by_work_ids[work_id]
         try:
-            self.works[work_id].shutdown()
-        except Exception as exc:
-            logger.exception(
-                'Error when shutting down work#{0}'.format(work_id),
-                exc_info=exc,
-            )
-        finally:
-            del self.works[work_id]
-            if self.work_queue_fileno() is not None:
-                os.close(work_id)
+            if work_id in self.registered_events_by_work_ids:
+                assert self.selector
+                for fileno in list(self.registered_events_by_work_ids[work_id].keys()):  # 使用list()防止迭代时修改
+                    try:
+                        logger.debug(
+                            'fd#{0} unregistered by work#{1}'.format(
+                                fileno, work_id,
+                            ),
+                        )
+                        self.selector.unregister(fileno)
+                    except Exception as e:
+                        logger.warning('Error unregistering fd#{0} for work#{1}: {1}'.format(fileno, work_id, str(e)))
+                self.registered_events_by_work_ids[work_id].clear()
+                del self.registered_events_by_work_ids[work_id]
+            
+            try:
+                if work_id in self.works:
+                    self.works[work_id].shutdown()
+            except Exception as exc:
+                logger.error('Error when shutting down work#{0}: {1}'.format(work_id, str(exc)))
+                logger.debug('Exception details: %s', traceback.format_exc())
+                record_exception('threadless_shutdown_work_error', {
+                    'error': str(exc),
+                    'traceback': traceback.format_exc(),
+                    'work_id': work_id
+                })
+            
+            finally:
+                if work_id in self.works:
+                    del self.works[work_id]
+                if self.work_queue_fileno() is not None:
+                    try:
+                        os.close(work_id)
+                    except Exception as e:
+                        logger.warning('Error closing work fd#{0}: {1}'.format(work_id, str(e)))
+        except Exception as e:
+            logger.error('Error cleaning up work#{0}: {1}'.format(work_id, str(e)))
+            logger.debug('Exception details: %s', traceback.format_exc())
+            record_exception('threadless_cleanup_work_error', {
+                'error': str(e),
+                'traceback': traceback.format_exc(),
+                'work_id': work_id
+            })
 
     def _create_tasks(
             self,
@@ -352,81 +459,184 @@ class Threadless(ABC, Generic[T]):
         assert self.loop
         tasks: Set['asyncio.Task[bool]'] = set()
         for work_id in work_by_ids:
-            if work_id == 0:
-                assert self._upstream_conn_pool
-                task = self.loop.create_task(
-                    self._upstream_conn_pool.handle_events(
-                        *work_by_ids[work_id],
-                    ),
-                )
-            else:
-                task = self.loop.create_task(
-                    self.works[work_id].handle_events(*work_by_ids[work_id]),
-                )
-            task._work_id = work_id     # type: ignore[attr-defined]
-            # task.set_name(work_id)
-            tasks.add(task)
+            try:
+                if work_id == 0:
+                    assert self._upstream_conn_pool
+                    task = self.loop.create_task(
+                        self._safe_conn_pool_handle_events(
+                            self._upstream_conn_pool,
+                            *work_by_ids[work_id],
+                        ),
+                    )
+                else:
+                    if work_id not in self.works:
+                        logger.warning('Work#{0} not found when creating task'.format(work_id))
+                        continue
+                    task = self.loop.create_task(
+                        self._safe_work_handle_events(
+                            self.works[work_id],
+                            *work_by_ids[work_id],
+                            work_id=work_id,
+                        ),
+                    )
+                task._work_id = work_id     # type: ignore[attr-defined]
+                tasks.add(task)
+            except Exception as e:
+                logger.error('Error creating task for work#{0}: {1}'.format(work_id, str(e)))
+                logger.debug('Exception details: %s', traceback.format_exc())
+                record_exception('threadless_create_task_error', {
+                    'error': str(e),
+                    'traceback': traceback.format_exc(),
+                    'work_id': work_id
+                })
+                # 清理有问题的工作
+                if work_id != 0 and work_id in self.works:
+                    self._cleanup(work_id)
         return tasks
+    async def _safe_work_handle_events(self, work, readables, writables, work_id) -> bool:
+        """安全地处理工作事件，隔离异常"""
+        try:
+            return await work.handle_events(readables, writables)
+        except Exception as e:
+            logger.error('Error handling events for work#{0}: {1}'.format(work_id, str(e)))
+            logger.debug('Exception details: %s', traceback.format_exc())
+            record_exception('threadless_work_handle_events_error', {
+                'error': str(e),
+                'traceback': traceback.format_exc(),
+                'work_id': work_id
+            })
+            # 返回True表示需要清理工作
+            return True
+    async def _safe_conn_pool_handle_events(self, conn_pool, readables, writables) -> bool:
+        """安全地处理连接池事件，隔离异常"""
+        try:
+            return await conn_pool.handle_events(readables, writables)
+        except Exception as e:
+            logger.error('Error handling connection pool events: {1}'.format(str(e)))
+            logger.debug('Exception details: %s', traceback.format_exc())
+            record_exception('threadless_conn_pool_handle_events_error', {
+                'error': str(e),
+                'traceback': traceback.format_exc()
+            })
+            # 返回False表示不需要清理连接池
+            return False
 
     async def _run_once(self) -> bool:
         assert self.loop is not None
-        work_by_ids, new_work_available = await self._selected_events()
-        # Accept new work if available
-        #
-        # TODO: We must use a work klass to handle
-        # client_queue fd itself a.k.a. accept_client
-        # will become handle_readables.
-        if new_work_available:
-            teardown = self.receive_from_work_queue()
-            if teardown:
-                return teardown
-        if len(work_by_ids) == 0:
-            return False
-        # Invoke Threadless.handle_events
-        self.unfinished.update(self._create_tasks(work_by_ids))
-        # logger.debug('Executing {0} works'.format(len(self.unfinished)))
-        # Cleanup finished tasks
-        for task in await self._wait_for_tasks():
-            # Checking for result can raise exception e.g.
-            # CancelledError, InvalidStateError or an exception
-            # from underlying task e.g. TimeoutError.
-            teardown = False
-            work_id = task._work_id     # type: ignore
+        try:
+            work_by_ids, new_work_available = await self._selected_events()
+            # Accept new work if available
+            #
+            # TODO: We must use a work klass to handle
+            # client_queue fd itself a.k.a. accept_client
+            # will become handle_readables.
+            if new_work_available:
+                try:
+                    teardown = self.receive_from_work_queue()
+                    if teardown:
+                        return teardown
+                except Exception as e:
+                    logger.error('Error receiving from work queue: {1}'.format(str(e)))
+                    logger.debug('Exception details: %s', traceback.format_exc())
+                    record_exception('threadless_receive_work_error', {
+                        'error': str(e),
+                        'traceback': traceback.format_exc()
+                    })
+            if len(work_by_ids) == 0:
+                return False
+            # Invoke Threadless.handle_events
             try:
-                teardown = task.result()
-            except Exception:
-                teardown = True
-            finally:
-                if teardown:
-                    self._cleanup(work_id)
-                    # self.cleanup(int(task.get_name()))
-        # logger.debug(
-        #     'Done executing works, {0} pending, {1} registered'.format(
-        #         len(self.unfinished), len(self.registered_events_by_work_ids),
-        #     ),
-        # )
-        return False
+                self.unfinished.update(self._create_tasks(work_by_ids))
+            except Exception as e:
+                logger.error('Error creating tasks: {1}'.format(str(e)))
+                logger.debug('Exception details: %s', traceback.format_exc())
+                record_exception('threadless_update_tasks_error', {
+                    'error': str(e),
+                    'traceback': traceback.format_exc()
+                })
+            # Cleanup finished tasks
+            try:
+                for task in await self._wait_for_tasks():
+                    # Checking for result can raise exception e.g.
+                    # CancelledError, InvalidStateError or an exception
+                    # from underlying task e.g. TimeoutError.
+                    teardown = False
+                    work_id = task._work_id     # type: ignore
+                    try:
+                        teardown = task.result()
+                    except asyncio.CancelledError:
+                        logger.debug('Task for work#{0} was cancelled'.format(work_id))
+                        teardown = True
+                    except Exception as e:
+                        logger.error('Exception in task for work#{0}: {1}'.format(work_id, str(e)))
+                        logger.debug('Exception details: %s', traceback.format_exc())
+                        record_exception('threadless_task_exception', {
+                            'error': str(e),
+                            'traceback': traceback.format_exc(),
+                            'work_id': work_id
+                        })
+                        teardown = True
+                    finally:
+                        if teardown:
+                            self._cleanup(work_id)
+            except Exception as e:
+                logger.error('Error waiting for tasks: {1}'.format(str(e)))
+                logger.debug('Exception details: %s', traceback.format_exc())
+                record_exception('threadless_wait_tasks_error', {
+                    'error': str(e),
+                    'traceback': traceback.format_exc()
+                })
+            return False
+        except Exception as e:
+            logger.error('Error in _run_once: {1}'.format(str(e)))
+            logger.debug('Exception details: %s', traceback.format_exc())
+            record_exception('threadless_run_once_error', {
+                'error': str(e),
+                'traceback': traceback.format_exc()
+            })
+            # 返回False表示继续运行
+            return False
 
     async def _run_forever(self) -> None:
         tick = 0
         try:
             while True:
-                if await self._run_once():
-                    break
-                # Check for inactive and shutdown signal
-                elapsed = tick * \
-                    (DEFAULT_SELECTOR_SELECT_TIMEOUT + self.wait_timeout)
-                if elapsed >= self.cleanup_inactive_timeout:
-                    self._cleanup_inactive()
-                    if self.running.is_set():
+                try:
+                    if await self._run_once():
                         break
-                    tick = 0
-                tick += 1
+                    # Check for inactive and shutdown signal
+                    elapsed = tick * \
+                        (DEFAULT_SELECTOR_SELECT_TIMEOUT + self.wait_timeout)
+                    if elapsed >= self.cleanup_inactive_timeout:
+                        self._cleanup_inactive()
+                        if self.running.is_set():
+                            break
+                        tick = 0
+                    tick += 1
+                except Exception as e:
+                    logger.error('Unhandled exception in _run_forever loop: {1}'.format(str(e)))
+                    logger.debug('Exception details: %s', traceback.format_exc())
+                    record_exception('threadless_run_forever_loop_error', {
+                        'error': str(e),
+                        'traceback': traceback.format_exc()
+                    })
+                    # 短暂睡眠以防止异常风暴
+                    await asyncio.sleep(0.1)
         except KeyboardInterrupt:
-            pass
+            logger.debug('Threadless received KeyboardInterrupt')
+        except Exception as e:
+            logger.critical('Critical error in _run_forever: {1}'.format(str(e)))
+            logger.debug('Exception details: %s', traceback.format_exc())
+            record_exception('threadless_run_forever_critical_error', {
+                'error': str(e),
+                'traceback': traceback.format_exc()
+            })
         finally:
-            if self.loop:
-                self.loop.stop()
+            try:
+                if self.loop and not self.loop.is_closed():
+                    self.loop.stop()
+            except Exception as e:
+                logger.warning('Error stopping event loop: {1}'.format(str(e)))
 
     def run(self) -> None:
         Logger.setup(

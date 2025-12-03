@@ -158,140 +158,178 @@ class HttpProxyPlugin(HttpProtocolHandlerPlugin):
         return [httpProtocols.HTTP_PROXY]
 
     async def get_descriptors(self) -> Descriptors:
+        """Get file descriptors with enhanced error handling and null protection."""
         r: List[int] = []
         w: List[int] = []
-        if (
-            self.upstream and
-            not self.upstream.closed and
-            self.upstream.connection
-        ):
-            r.append(self.upstream.connection.fileno())
-        if (
-            self.upstream and
-            not self.upstream.closed and
-            self.upstream.has_buffer() and
-            self.upstream.connection
-        ):
-            w.append(self.upstream.connection.fileno())
-        # TODO(abhinavsingh): We need to keep a mapping of plugin and
-        # descriptors registered by them, so that within write/read blocks
-        # we can invoke the right plugin callbacks.
-        for plugin in self.plugins.values():
-            plugin_read_desc, plugin_write_desc = await plugin.get_descriptors()
-            r.extend(plugin_read_desc)
-            w.extend(plugin_write_desc)
-        return r, w
+        
+        try:
+            # Add upstream descriptors with null protection
+            if self.upstream and not self.upstream.closed:
+                try:
+                    fileno = self.upstream.fileno()
+                    if fileno is not None:
+                        r.append(fileno)
+                        if self.upstream.has_buffer():
+                            w.append(fileno)
+                except Exception as e:
+                    logger.warning("Failed to get upstream file descriptor: %s", str(e))
+                    record_exception("DescriptorError", {"error": str(e), "component": "upstream"})
+            
+            # Add plugin descriptors with error handling
+            for plugin_name, plugin in self.plugins.items():
+                try:
+                    plugin_read_desc, plugin_write_desc = await plugin.get_descriptors()
+                    r.extend(plugin_read_desc)
+                    w.extend(plugin_write_desc)
+                except Exception as e:
+                    logger.warning("Plugin %s failed to get descriptors: %s", plugin_name, str(e))
+                    record_exception("PluginDescriptorError", {"plugin": plugin_name, "error": str(e)})
+            
+            return r, w
+        except Exception as e:
+            logger.error("Unexpected error in get_descriptors: %s", str(e), exc_info=True)
+            record_exception("UnexpectedDescriptorError", {"error": str(e)})
+            return [], []
 
     async def write_to_descriptors(self, w: Writables) -> bool:
-        if (
-            self.upstream
-            and not self.upstream.closed
-            and self.upstream.connection.fileno() not in w
-        ) or not self.upstream:
-            # Currently, we just call write/read block of each plugins.  It is
-            # plugins responsibility to ignore this callback, if passed descriptors
-            # doesn't contain the descriptor they registered.
-            for plugin in self.plugins.values():
-                teardown = await plugin.write_to_descriptors(w)
-                if teardown:
-                    return True
-        elif self.upstream and not self.upstream.closed and \
-                self.upstream.has_buffer() and \
-                self.upstream.connection.fileno() in w:
-            logger.debug('Server is write ready, flushing...')
-            try:
-                self.upstream.flush(self.flags.max_sendbuf_size)
-            except ssl.SSLWantWriteError:
-                logger.warning(
-                    'SSLWantWriteError while trying to flush to server, will retry',
-                )
+        """Write to descriptors with enhanced error handling and null protection."""
+        try:
+            # Handle plugin write operations
+            if not self.upstream or self.upstream.closed:
+                for plugin_name, plugin in self.plugins.items():
+                    try:
+                        teardown = await plugin.write_to_descriptors(w)
+                        if teardown:
+                            return True
+                    except Exception as e:
+                        logger.warning("Plugin %s failed in write_to_descriptors: %s", plugin_name, str(e))
+                        record_exception("PluginWriteError", {"plugin": plugin_name, "error": str(e)})
                 return False
-            except BrokenPipeError:
-                logger.warning(
-                    'BrokenPipeError when flushing buffer for server',
-                )
-                return self._close_and_release()
-            except OSError as e:
-                logger.exception(
-                    'OSError when flushing buffer to server', exc_info=e,
-                )
-                return self._close_and_release()
-        return False
+            
+            # Check if upstream is in writable descriptors
+            upstream_fileno = self.upstream.fileno()
+            if upstream_fileno is None or upstream_fileno not in w:
+                return False
+            
+            # Flush upstream buffer
+            if self.upstream.has_buffer():
+                logger.debug('Server is write ready, flushing...')
+                try:
+                    self.upstream.flush(self.flags.max_sendbuf_size)
+                except ssl.SSLWantWriteError:
+                    logger.debug('SSLWantWriteError while flushing to server, will retry')
+                    return False
+                except BrokenPipeError:
+                    logger.warning('BrokenPipeError when flushing buffer for server')
+                    record_exception("UpstreamBrokenPipe", {"error": "Broken pipe during flush"})
+                    return self._close_and_release()
+                except OSError as e:
+                    logger.exception('OSError when flushing buffer to server', exc_info=e)
+                    record_exception("UpstreamOSError", {"error": str(e), "errno": e.errno})
+                    return self._close_and_release()
+                except Exception as e:
+                    logger.error('Unexpected error when flushing buffer to server', exc_info=True)
+                    record_exception("UnexpectedUpstreamWriteError", {"error": str(e)})
+                    return self._close_and_release()
+            
+            return False
+        except Exception as e:
+            logger.error('Unexpected error in write_to_descriptors: %s', str(e), exc_info=True)
+            record_exception("UnexpectedWriteDescriptorsError", {"error": str(e)})
+            return self._close_and_release()
 
     async def read_from_descriptors(self, r: Readables) -> bool:
-        if (
-            self.upstream
-            and not self.upstream.closed
-            and self.upstream.connection.fileno() not in r
-        ) or not self.upstream:
-            # Currently, we just call write/read block of each plugins.  It is
-            # plugins responsibility to ignore this callback, if passed descriptors
-            # doesn't contain the descriptor they registered for.
-            for plugin in self.plugins.values():
-                teardown = await plugin.read_from_descriptors(r)
-                if teardown:
-                    return True
-        elif self.upstream \
-                and not self.upstream.closed \
-                and self.upstream.connection.fileno() in r:
+        """Read from descriptors with enhanced error handling and null protection."""
+        try:
+            # Handle plugin read operations
+            if not self.upstream or self.upstream.closed:
+                for plugin_name, plugin in self.plugins.items():
+                    try:
+                        teardown = await plugin.read_from_descriptors(r)
+                        if teardown:
+                            return True
+                    except Exception as e:
+                        logger.warning("Plugin %s failed in read_from_descriptors: %s", plugin_name, str(e))
+                        record_exception("PluginReadError", {"plugin": plugin_name, "error": str(e)})
+                return False
+            
+            # Check if upstream is in readable descriptors
+            upstream_fileno = self.upstream.fileno()
+            if upstream_fileno is None or upstream_fileno not in r:
+                return False
+            
+            # Read from upstream
             logger.debug('Server is read ready, receiving...')
             try:
-                raw = self.upstream.recv(self.flags.server_recvbuf_size)
+                raw = self.upstream.read(self.flags.server_recvbuf_size)
             except TimeoutError as e:
-                self._close_and_release()
-                if e.errno == errno.ETIMEDOUT:
-                    logger.warning(
-                        '%s:%d timed out on recv' %
-                        self.upstream.addr,
-                    )
-                    return True
-                raise e
-            except ssl.SSLWantReadError:    # Try again later
-                # logger.warning('SSLWantReadError encountered while reading from server, will retry ...')
+                logger.warning('%s:%d timed out on recv', *self.upstream.addr)
+                record_exception("UpstreamReadTimeout", {"host": self.upstream.addr[0], "port": self.upstream.addr[1]})
+                return self._close_and_release()
+            except ssl.SSLWantReadError:
+                logger.debug('SSLWantReadError encountered while reading from server, will retry')
                 return False
             except OSError as e:
                 if e.errno == errno.EHOSTUNREACH:
-                    logger.warning(
-                        '%s:%d unreachable on recv' %
-                        self.upstream.addr,
-                    )
-                if e.errno == errno.ECONNRESET:
-                    logger.warning(
-                        'Connection reset by upstream: {0}:{1}'.format(
-                            *self.upstream.addr,
-                        ),
-                    )
+                    logger.warning('%s:%d unreachable on recv', *self.upstream.addr)
+                    record_exception("UpstreamUnreachable", {"host": self.upstream.addr[0], "port": self.upstream.addr[1]})
+                elif e.errno == errno.ECONNRESET:
+                    logger.warning('Connection reset by upstream: %s:%d', *self.upstream.addr)
+                    record_exception("UpstreamConnectionReset", {"host": self.upstream.addr[0], "port": self.upstream.addr[1]})
                 else:
-                    logger.warning(
-                        'Exception while receiving from %s connection#%d with reason %r' %
-                        (self.upstream.tag, self.upstream.connection.fileno(), e),
-                    )
+                    logger.warning('Exception while receiving from %s connection#%d with reason %r',
+                                self.upstream.tag, upstream_fileno, e)
+                    record_exception("UpstreamOSError", {"error": str(e), "errno": e.errno})
                 return self._close_and_release()
-
+            except Exception as e:
+                logger.error('Unexpected error while reading from upstream', exc_info=True)
+                record_exception("UnexpectedUpstreamReadError", {"error": str(e)})
+                return self._close_and_release()
+            
+            # Handle closed connection
             if raw is None:
                 logger.debug('Server closed connection, tearing down...')
+                record_exception("UpstreamConnectionClosed", {"host": self.upstream.addr[0], "port": self.upstream.addr[1]})
                 return self._close_and_release()
-
-            for plugin in self.plugins.values():
-                raw = plugin.handle_upstream_chunk(raw)
-                if raw is None:
+            
+            # Process raw data through plugins
+            processed_raw = raw
+            for plugin_name, plugin in self.plugins.items():
+                try:
+                    processed_raw = plugin.handle_upstream_chunk(processed_raw)
+                    if processed_raw is None:
+                        break
+                except Exception as e:
+                    logger.warning("Plugin %s failed to handle upstream chunk: %s", plugin_name, str(e))
+                    record_exception("PluginHandleChunkError", {"plugin": plugin_name, "error": str(e)})
+                    processed_raw = None
                     break
-
-            # parse incoming response packet
-            # only for non-https requests and when
-            # tls interception is enabled
-            if raw is not None:
-                if not self.request.is_https_tunnel or self._tls_intercept_enabled:
-                    if self.response.is_complete:
-                        self.handle_pipeline_response(raw)
+            
+            # Queue processed data for client
+            if processed_raw is not None:
+                try:
+                    # Parse response if needed
+                    if not self.request.is_https_tunnel or self._tls_intercept_enabled:
+                        if self.response.is_complete:
+                            self.handle_pipeline_response(processed_raw)
+                        else:
+                            self.response.parse(processed_raw)
+                            self.emit_response_events(len(processed_raw))
                     else:
-                        self.response.parse(raw)
-                        self.emit_response_events(len(raw))
-                else:
-                    self.response.total_size += len(raw)
-                # queue raw data for client
-                self.client.queue(raw)
-        return False
+                        self.response.total_size += len(processed_raw)
+                    
+                    # Queue data for client
+                    self.client.queue(processed_raw)
+                except Exception as e:
+                    logger.error('Failed to process or queue upstream data', exc_info=True)
+                    record_exception("DataProcessingError", {"error": str(e)})
+                    return self._close_and_release()
+            
+            return False
+        except Exception as e:
+            logger.error('Unexpected error in read_from_descriptors: %s', str(e), exc_info=True)
+            record_exception("UnexpectedReadDescriptorsError", {"error": str(e)})
+            return self._close_and_release()
 
     def on_client_connection_close(self) -> None:
         context = {
@@ -405,70 +443,93 @@ class HttpProxyPlugin(HttpProtocolHandlerPlugin):
 
     # Can return None to tear down connection
     def on_client_data(self, raw: memoryview) -> None:
-        # For scenarios when an upstream connection was never established,
-        # let plugin do whatever they wish to.  These are special scenarios
-        # where plugins are trying to do something magical.  Within the core
-        # we don't know the context.  In fact, we are not even sure if data
-        # exchanged is http spec compliant.
-        #
-        # Hence, here we pass raw data to HTTP proxy plugins as is.
-        #
-        # We only call handle_client_data once original request has been
-        # completely received
-        if not self.upstream:
-            for plugin in self.plugins.values():
-                o = plugin.handle_client_data(raw)
-                if o is None:
-                    return
-                raw = o
-        elif self.upstream and not self.upstream.closed:
-            # For http proxy requests, handle pipeline case.
-            # We also handle pipeline scenario for https proxy
-            # requests is TLS interception is enabled.
+        """Handle client data with enhanced error handling and null protection."""
+        try:
+            # Validate input
+            if raw is None:
+                logger.warning("Received None raw data from client")
+                return
+            
+            # Handle case when upstream is not available
+            if not self.upstream or self.upstream.closed:
+                processed_raw = raw
+                for plugin_name, plugin in self.plugins.items():
+                    try:
+                        processed_raw = plugin.handle_client_data(processed_raw)
+                        if processed_raw is None:
+                            return
+                    except Exception as e:
+                        logger.warning("Plugin %s failed to handle client data: %s", plugin_name, str(e))
+                        record_exception("PluginHandleClientDataError", {"plugin": plugin_name, "error": str(e)})
+                        return
+                return
+            
+            # Handle pipeline requests
             if self.request.is_complete and (
                 not self.request.is_https_tunnel or self._tls_intercept_enabled
             ):
-                if self.pipeline_request is not None and \
-                        self.pipeline_request.is_connection_upgrade:
-                    # Previous pipelined request was a WebSocket
-                    # upgrade request. Incoming client data now
-                    # must be treated as WebSocket protocol packets.
-                    self.upstream.queue(raw)
-                    return
-                if self.pipeline_request is None:
-                    # For pipeline requests, we never
-                    # want to use --enable-proxy-protocol flag
-                    # as proxy protocol header will not be present
-                    #
-                    # TODO: HTTP parser must be smart about detecting
-                    # HA proxy protocol or we must always explicitly pass
-                    # the flag when we are expecting HA proxy protocol
-                    # request line before HTTP request lines.
-                    self.pipeline_request = HttpParser(
-                        httpParserTypes.REQUEST_PARSER,
-                    )
-                self.pipeline_request.parse(raw)
-                if self.pipeline_request.is_complete:
-                    for plugin in self.plugins.values():
-                        assert self.pipeline_request is not None
-                        r = plugin.handle_client_request(self.pipeline_request)
-                        if r is None:
+                try:
+                    if self.pipeline_request is not None and \
+                            self.pipeline_request.is_connection_upgrade:
+                        # Previous pipelined request was a WebSocket upgrade
+                        self.upstream.queue(raw)
+                        return
+                    
+                    # Create new pipeline request if needed
+                    if self.pipeline_request is None:
+                        self.pipeline_request = HttpParser(
+                            httpParserTypes.REQUEST_PARSER,
+                        )
+                    
+                    # Parse pipeline request
+                    self.pipeline_request.parse(raw)
+                    
+                    # Process complete pipeline request
+                    if self.pipeline_request.is_complete:
+                        # Process through plugins
+                        for plugin_name, plugin in self.plugins.items():
+                            try:
+                                processed_request = plugin.handle_client_request(self.pipeline_request)
+                                if processed_request is None:
+                                    return
+                                self.pipeline_request = processed_request
+                            except Exception as e:
+                                logger.warning("Plugin %s failed to handle client request: %s", plugin_name, str(e))
+                                record_exception("PluginHandleClientRequestError", {"plugin": plugin_name, "error": str(e)})
+                                return
+                        
+                        # Queue request to upstream
+                        try:
+                            request_data = memoryview(self.pipeline_request.build())
+                            self.upstream.queue(request_data)
+                            
+                            # Reset pipeline request if not upgrade
+                            if not self.pipeline_request.is_connection_upgrade:
+                                self.pipeline_request = None
+                        except Exception as e:
+                            logger.error("Failed to build or queue pipeline request", exc_info=True)
+                            record_exception("PipelineRequestError", {"error": str(e)})
+                            self._close_and_release()
                             return
-                        self.pipeline_request = r
-                    assert self.pipeline_request is not None
-                    # TODO(abhinavsingh): Remove memoryview wrapping here after
-                    # parser is fully memoryview compliant
-                    self.upstream.queue(
-                        memoryview(
-                            self.pipeline_request.build(),
-                        ),
-                    )
-                    if not self.pipeline_request.is_connection_upgrade:
-                        self.pipeline_request = None
-            # For scenarios where we cannot peek into the data,
-            # simply queue for upstream server.
+                except Exception as e:
+                    logger.error("Failed to process pipeline request", exc_info=True)
+                    record_exception("PipelineProcessingError", {"error": str(e)})
+                    self._close_and_release()
+                    return
             else:
-                self.upstream.queue(raw)
+                # Queue data directly for upstream
+                try:
+                    self.upstream.queue(raw)
+                except Exception as e:
+                    logger.error("Failed to queue data to upstream", exc_info=True)
+                    record_exception("UpstreamQueueError", {"error": str(e)})
+                    self._close_and_release()
+                    return
+        except Exception as e:
+            logger.error('Unexpected error in on_client_data: %s', str(e), exc_info=True)
+            record_exception("UnexpectedClientDataError", {"error": str(e)})
+            self._close_and_release()
+            return
 
     @property
     def _tls_intercept_enabled(self) -> bool:
@@ -485,73 +546,144 @@ class HttpProxyPlugin(HttpProtocolHandlerPlugin):
         return do_intercept
 
     def on_request_complete(self) -> Union[socket.socket, bool]:
-        self.emit_request_complete()
-
-        # Invoke plugin.before_upstream_connection
-        #
-        # before_upstream_connection can:
-        # 1) Raise HttpRequestRejected exception to reject the connection
-        # 2) return None to continue without establishing an upstream server connection
-        #    e.g. for scenarios when plugins want to return response from cache, or,
-        #    via out-of-band over the network request.
-        do_connect = True
-        for plugin in self.plugins.values():
-            r = plugin.before_upstream_connection(self.request)
-            if r is None:
-                do_connect = False
-                break
-            self.request = r
-
-        # Connect to upstream
-        if do_connect:
-            self.connect_upstream()
-
-        # Invoke plugin.handle_client_request
-        for plugin in self.plugins.values():
-            assert self.request is not None
-            r = plugin.handle_client_request(self.request)
-            if r is not None:
-                self.request = r
-            else:
+        """处理请求完成事件，添加完善的异常处理和输入验证"""
+        try:
+            # 输入验证
+            if not self.request:
+                logger.error('Request object is None in on_request_complete')
+                record_exception('on_request_complete_error', {
+                    'client_address': self.client.addr if hasattr(self.client, 'addr') else 'unknown',
+                    'error': 'Request object is None'
+                })
                 return False
 
-        # For https requests, respond back with tunnel established response.
-        # Optionally, setup interceptor if TLS interception is enabled.
-        if self.upstream:
-            if self.request.is_https_tunnel:
-                self.client.queue(PROXY_TUNNEL_ESTABLISHED_RESPONSE_PKT)
-                if self._tls_intercept_enabled:
-                    return self.intercept()
-            # If an upstream server connection was established for http request,
-            # queue the request for upstream server.
-            else:
-                # - proxy-connection header is a mistake, it doesn't seem to be
-                #   officially documented in any specification, drop it.
-                # - proxy-authorization is of no use for upstream, remove it.
-                self.request.del_headers(
-                    [
-                        httpHeaders.PROXY_AUTHORIZATION,
-                        httpHeaders.PROXY_CONNECTION,
-                    ],
-                )
-                # - For HTTP/1.0, connection header defaults to close
-                # - For HTTP/1.1, connection header defaults to keep-alive
-                # Respect headers sent by client instead of manipulating
-                # Connection or Keep-Alive header.  However, note that per
-                # https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/Connection
-                # connection headers are meant for communication between client and
-                # first intercepting proxy.
-                self.request.add_headers(
-                    [(b'Via', b'1.1 %s' % PROXY_AGENT_HEADER_VALUE)],
-                )
-                # Disable args.disable_headers before dispatching to upstream
-                self.upstream.queue(
-                    memoryview(
-                        self.request.build(
-                            disable_headers=self.flags.disable_headers,
-                        ),
-                    ),
-                )
+            self.emit_request_complete()
+
+            # Invoke plugin.before_upstream_connection
+            #
+            # before_upstream_connection can:
+            # 1) Raise HttpRequestRejected exception to reject the connection
+            # 2) return None to continue without establishing an upstream server connection
+            #    e.g. for scenarios when plugins want to return response from cache, or,
+            #    via out-of-band over the network request.
+            do_connect = True
+            for plugin in self.plugins.values():
+                try:
+                    r = plugin.before_upstream_connection(self.request)
+                    if r is None:
+                        do_connect = False
+                        break
+                    self.request = r
+                except Exception as e:
+                    logger.error('Error in plugin.before_upstream_connection: %s', str(e))
+                    logger.debug('Exception details: %s', traceback.format_exc())
+                    record_exception('plugin_before_upstream_error', {
+                        'plugin_name': plugin.__class__.__name__,
+                        'client_address': self.client.addr if hasattr(self.client, 'addr') else 'unknown',
+                        'error': str(e),
+                        'traceback': traceback.format_exc()
+                    })
+                    # 插件错误时继续处理，但记录错误
+                    continue
+
+            # Connect to upstream
+            if do_connect:
+                try:
+                    self.connect_upstream()
+                except Exception as e:
+                    logger.error('Error connecting to upstream: %s', str(e))
+                    logger.debug('Exception details: %s', traceback.format_exc())
+                    record_exception('upstream_connection_error', {
+                        'client_address': self.client.addr if hasattr(self.client, 'addr') else 'unknown',
+                        'error': str(e),
+                        'traceback': traceback.format_exc()
+                    })
+                    # 连接失败时尝试关闭并释放资源
+                    self._close_and_release()
+                    return False
+
+            # Invoke plugin.handle_client_request
+            for plugin in self.plugins.values():
+                try:
+                    assert self.request is not None
+                    r = plugin.handle_client_request(self.request)
+                    if r is not None:
+                        self.request = r
+                    else:
+                        return False
+                except Exception as e:
+                    logger.error('Error in plugin.handle_client_request: %s', str(e))
+                    logger.debug('Exception details: %s', traceback.format_exc())
+                    record_exception('plugin_handle_request_error', {
+                        'plugin_name': plugin.__class__.__name__,
+                        'client_address': self.client.addr if hasattr(self.client, 'addr') else 'unknown',
+                        'error': str(e),
+                        'traceback': traceback.format_exc()
+                    })
+                    # 插件错误时继续处理，但记录错误
+                    continue
+
+            # For https requests, respond back with tunnel established response.
+            # Optionally, setup interceptor if TLS interception is enabled.
+            if self.upstream:
+                try:
+                    if self.request.is_https_tunnel:
+                        self.client.queue(PROXY_TUNNEL_ESTABLISHED_RESPONSE_PKT)
+                        if self._tls_intercept_enabled:
+                            return self.intercept()
+                    # If an upstream server connection was established for http request,
+                    # queue the request for upstream server.
+                    else:
+                        # - proxy-connection header is a mistake, it doesn't seem to be
+                        #   officially documented in any specification, drop it.
+                        # - proxy-authorization is of no use for upstream, remove it.
+                        self.request.del_headers(
+                            [
+                                httpHeaders.PROXY_AUTHORIZATION,
+                                httpHeaders.PROXY_CONNECTION,
+                            ],
+                        )
+                        # - For HTTP/1.0, connection header defaults to close
+                        # - For HTTP/1.1, connection header defaults to keep-alive
+                        # Respect headers sent by client instead of manipulating
+                        # Connection or Keep-Alive header.  However, note that per
+                        # https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/Connection
+                        # connection headers are meant for communication between client and
+                        # first intercepting proxy.
+                        self.request.add_headers(
+                            [(b'Via', b'1.1 %s' % PROXY_AGENT_HEADER_VALUE)],
+                        )
+                        # Disable args.disable_headers before dispatching to upstream
+                        self.upstream.queue(
+                            memoryview(
+                                self.request.build(
+                                    disable_headers=self.flags.disable_headers,
+                                ),
+                            ),
+                        )
+                except Exception as e:
+                    logger.error('Error processing request after upstream connection: %s', str(e))
+                    logger.debug('Exception details: %s', traceback.format_exc())
+                    record_exception('request_processing_error', {
+                        'client_address': self.client.addr if hasattr(self.client, 'addr') else 'unknown',
+                        'upstream_address': self.upstream.addr if hasattr(self.upstream, 'addr') else 'unknown',
+                        'error': str(e),
+                        'traceback': traceback.format_exc()
+                    })
+                    # 处理失败时尝试关闭并释放资源
+                    self._close_and_release()
+                    return False
+        except Exception as e:
+            logger.critical('Unhandled exception in on_request_complete: %s', str(e))
+            logger.debug('Exception details: %s', traceback.format_exc())
+            record_exception('on_request_complete_unhandled', {
+                'client_address': self.client.addr if hasattr(self.client, 'addr') else 'unknown',
+                'error': str(e),
+                'traceback': traceback.format_exc()
+            })
+            # 发生未处理异常时关闭并释放资源
+            self._close_and_release()
+            return False
         return False
 
     def handle_pipeline_response(self, raw: memoryview) -> None:
@@ -564,71 +696,95 @@ class HttpProxyPlugin(HttpProtocolHandlerPlugin):
             self.pipeline_response = None
 
     def connect_upstream(self) -> None:
+        """Connect to upstream with enhanced error handling and null protection."""
         host, port = self.request.host, self.request.port
-        if host and port:
-            try:
-                # Invoke plugin.resolve_dns
-                upstream_ip, source_addr = None, None
-                for plugin in self.plugins.values():
-                    upstream_ip, source_addr = plugin.resolve_dns(
-                        text_(host), port,
-                    )
+        
+        # Validate host and port
+        if not host or not port:
+            error_msg = 'Both host and port must exist for upstream connection'
+            logger.error(error_msg)
+            record_exception("InvalidUpstreamError", {"error": error_msg})
+            raise HttpProtocolException(error_msg)
+        
+        host_str = text_(host)
+        port_int = int(port)
+        
+        try:
+            # Resolve DNS through plugins
+            upstream_ip, source_addr = None, None
+            for plugin_name, plugin in self.plugins.items():
+                try:
+                    upstream_ip, source_addr = plugin.resolve_dns(host_str, port_int)
                     if upstream_ip or source_addr:
                         break
-                logger.debug(
-                    'Connecting to upstream %s:%d' %
-                    (text_(host), port),
-                )
-                if self.flags.enable_conn_pool:
-                    assert self.upstream_conn_pool
-                    with self.lock:
-                        created, self.upstream = self.upstream_conn_pool.acquire(
-                            (text_(host), port),
-                        )
-                else:
-                    created, self.upstream = True, TcpServerConnection(
-                        text_(host), port,
-                    )
-                    # Connect with overridden upstream IP and source address
-                    # if any of the plugin returned a non-null value.
-                    self.upstream.connect(
-                        addr=None if not upstream_ip else (
-                            upstream_ip, port,
-                        ), source_address=source_addr,
-                    )
+                except Exception as e:
+                    logger.warning("Plugin %s failed to resolve DNS: %s", plugin_name, str(e))
+                    record_exception("PluginDNSResolutionError", {"plugin": plugin_name, "error": str(e)})
+            
+            logger.debug('Connecting to upstream %s:%d', host_str, port_int)
+            
+            # Acquire connection from pool or create new
+            if self.flags.enable_conn_pool:
+                if not self.upstream_conn_pool:
+                    error_msg = 'Connection pool is not initialized'
+                    logger.error(error_msg)
+                    record_exception("ConnPoolNotInitialized", {"error": error_msg})
+                    raise ProxyConnectionFailed(host_str, port_int, error_msg)
+                
+                with self.lock:
+                    try:
+                        created, self.upstream = self.upstream_conn_pool.acquire((host_str, port_int))
+                    except Exception as e:
+                        logger.error('Failed to acquire connection from pool: %s', str(e))
+                        record_exception("ConnPoolAcquireError", {"error": str(e)})
+                        raise ProxyConnectionFailed(host_str, port_int, f"Connection pool error: {str(e)}") from e
+            else:
+                # Create new TCP connection
+                try:
+                    self.upstream = TcpServerConnection(host_str, port_int)
+                    created = True
+                    
+                    # Connect with optional overrides
+                    connect_addr = (upstream_ip, port_int) if upstream_ip else None
+                    self.upstream.connect(addr=connect_addr, source_address=source_addr)
+                    self.upstream.set_timeout(self.flags.server_recv_timeout or DEFAULT_TIMEOUT)
                     self.upstream.connection.setblocking(False)
-                if not created:
-                    # NOTE: Acquired connection might be in an unusable state.
-                    #
-                    # This can only be confirmed by reading from connection.
-                    # For stale connections, we will receive None, indicating
-                    # to drop the connection.
-                    #
-                    # If that happen, we must acquire a fresh connection.
-                    logger.info(
-                        'Reusing connection to upstream %s:%d' %
-                        (text_(host), port),
-                    )
-                    return
-                logger.debug(
-                    'Connected to upstream %s:%s' %
-                    (text_(host), port),
-                )
-            except Exception as e:  # TimeoutError, socket.gaierror
-                logger.warning(
-                    'Unable to connect with upstream %s:%d due to %s' % (
-                        text_(host), port, str(e),
-                    ),
-                )
-                if self.flags.enable_conn_pool and self.upstream:
-                    assert self.upstream_conn_pool
+                except Exception as e:
+                    logger.error('Failed to create or connect upstream connection: %s', str(e))
+                    record_exception("UpstreamConnectionError", {"error": str(e)})
+                    if self.upstream:
+                        self.upstream.close()
+                    raise ProxyConnectionFailed(host_str, port_int, f"Connection error: {str(e)}") from e
+            
+            # Log connection status
+            if not created:
+                logger.info('Reusing connection to upstream %s:%d', host_str, port_int)
+            else:
+                logger.debug('Connected to upstream %s:%d', host_str, port_int)
+                
+        except Exception as e:
+            # Cleanup and re-raise with proper exception
+            logger.warning('Unable to connect with upstream %s:%d due to %s', host_str, port_int, str(e))
+            
+            # Release connection back to pool if needed
+            if self.flags.enable_conn_pool and self.upstream and self.upstream_conn_pool:
+                try:
                     with self.lock:
                         self.upstream_conn_pool.release(self.upstream)
-                raise ProxyConnectionFailed(
-                    text_(host), port, repr(e),
-                ) from e
-        else:
-            raise HttpProtocolException('Both host and port must exist')
+                except Exception as release_e:
+                    logger.warning('Failed to release connection back to pool: %s', str(release_e))
+                    record_exception("ConnPoolReleaseError", {"error": str(release_e)})
+            
+            # Close connection if we created it
+            elif not self.flags.enable_conn_pool and self.upstream:
+                self.upstream.close()
+            
+            # Reset upstream reference
+            self.upstream = None
+            
+            # Record exception and re-raise
+            record_exception("UpstreamConnectFailed", {"host": host_str, "port": port_int, "error": str(e)})
+            raise ProxyConnectionFailed(host_str, port_int, repr(e)) from e
 
     #
     # Interceptor related methods
@@ -746,39 +902,66 @@ class HttpProxyPlugin(HttpProtocolHandlerPlugin):
         return cert_file_path
 
     def intercept(self) -> Union[socket.socket, bool]:
-        # Perform SSL/TLS handshake with upstream
-        teardown = self.wrap_server()
-        if teardown:
-            return teardown
-        # Generate certificate and perform handshake with client
-        # wrap_client also flushes client data before wrapping
-        # sending to client can raise, handle expected exceptions
-        teardown = self.wrap_client()
-        if teardown:
-            return teardown
-        # Update all plugin connection reference
-        # TODO(abhinavsingh): Is this required?
-        for plugin in self.plugins.values():
-            plugin.client._conn = self.client.connection
-        return self.client.connection
+        """Intercept TLS connection with enhanced error handling."""
+        try:
+            # Perform SSL/TLS handshake with upstream
+            teardown = self.wrap_server()
+            if teardown:
+                return False
+            # Generate certificate and perform handshake with client
+            # wrap_client also flushes client data before wrapping
+            # sending to client can raise, handle expected exceptions
+            teardown = self.wrap_client()
+            if teardown:
+                return False
+            # Update all plugin connection reference
+            # TODO(abhinavsingh): Is this required?
+            for plugin in self.plugins.values():
+                plugin.client._conn = self.client.connection
+            return self.client.connection
+            
+        except Exception as e:
+            logger.critical('Unexpected error in intercept: %s', str(e))
+            logger.debug('Exception details: %s', traceback.format_exc())
+            record_exception('intercept_unknown_error', {
+                'client_address': self.client.addr if hasattr(self.client, 'addr') else 'unknown',
+                'error': str(e),
+                'traceback': traceback.format_exc()
+            })
+            self._close_and_release()
+            return False
 
     def wrap_server(self) -> bool:
-        assert self.upstream is not None
-        assert isinstance(self.upstream.connection, socket.socket)
-        do_close = False
+        """Wrap upstream server connection with SSL/TLS with enhanced error handling."""
         try:
-            # pylint: disable=E1101
-            verify_mode = (
-                ssl.VerifyMode.CERT_NONE
-                if self.flags.insecure_tls_interception
-                else ssl.VerifyMode.CERT_REQUIRED
-            )
-            self.upstream.wrap(
-                text_(self.request.host),
-                self.flags.ca_file,
-                as_non_blocking=True,
-                verify_mode=verify_mode,
-            )
+            assert self.upstream is not None
+            assert isinstance(self.upstream.connection, socket.socket)
+            
+            # 设置SSL握手超时
+            original_timeout = self.upstream.connection.gettimeout()
+            self.upstream.connection.settimeout(self.ssl_handshake_timeout)
+            
+            try:
+                # pylint: disable=E1101
+                verify_mode = (
+                    ssl.VerifyMode.CERT_NONE
+                    if self.flags.insecure_tls_interception
+                    else ssl.VerifyMode.CERT_REQUIRED
+                )
+                self.upstream.wrap(
+                    text_(self.request.host),
+                    self.flags.ca_file,
+                    as_non_blocking=True,
+                    verify_mode=verify_mode,
+                )
+                if hasattr(self.upstream, 'ssl_handshake_completed'):
+                    self.upstream.ssl_handshake_completed = True
+                logger.debug('Server connection wrapped successfully')
+                return False
+            finally:
+                # 恢复原始超时设置
+                self.upstream.connection.settimeout(original_timeout)
+                
         except ssl.SSLCertVerificationError:    # Server raised certificate verification error
             # When --disable-interception-on-ssl-cert-verification-error flag is on,
             # we will cache such upstream hosts and avoid intercepting them for future
@@ -789,7 +972,11 @@ class HttpProxyPlugin(HttpProtocolHandlerPlugin):
                     self.upstream.addr[0],
                 ),
             )
-            do_close = True
+            record_exception('server_ssl_cert_verification_error', {
+                'host': self.upstream.addr[0] if self.upstream else 'unknown',
+                'error': 'Certificate verification failed'
+            })
+            return True
         except ssl.SSLError as e:
             if e.reason == 'SSLV3_ALERT_HANDSHAKE_FAILURE':
                 logger.warning(
@@ -798,16 +985,31 @@ class HttpProxyPlugin(HttpProtocolHandlerPlugin):
                         self.upstream.addr[0],
                     ),
                 )
+                record_exception('server_ssl_handshake_failure', {
+                    'host': self.upstream.addr[0] if self.upstream else 'unknown',
+                    'error': e.reason
+                })
             else:
                 logger.exception(
                     'SSLError when wrapping client for upstream: {0}'.format(
                         self.upstream.addr[0],
                     ), exc_info=e,
                 )
-            do_close = True
-        if not do_close:
-            assert isinstance(self.upstream.connection, ssl.SSLSocket)
-        return do_close
+                record_exception('server_ssl_general_error', {
+                    'host': self.upstream.addr[0] if self.upstream else 'unknown',
+                    'error': str(e),
+                    'traceback': traceback.format_exc()
+                })
+            return True
+        except Exception as e:
+            logger.error('Error wrapping server connection: %s', str(e))
+            logger.debug('Exception details: %s', traceback.format_exc())
+            record_exception('server_wrap_general_error', {
+                'host': self.upstream.addr[0] if self.upstream else 'unknown',
+                'error': str(e),
+                'traceback': traceback.format_exc()
+            })
+            return True
 
     def wrap_client(self) -> bool:
         assert self.upstream is not None and self.flags.ca_signing_key_file is not None
@@ -964,10 +1166,93 @@ class HttpProxyPlugin(HttpProtocolHandlerPlugin):
     #
 
     def _close_and_release(self) -> bool:
-        if self.flags.enable_conn_pool:
-            assert self.upstream and not self.upstream.closed and self.upstream_conn_pool
-            self.upstream.closed = True
-            with self.lock:
-                self.upstream_conn_pool.release(self.upstream)
+        """Close upstream connection and release any acquired resources with enhanced error handling."""
+        try:
+            # 输入验证和空指针防护
+            if not self.upstream:
+                logger.debug('No upstream connection to close')
+                return True
+
+            upstream_address = self.upstream.addr if hasattr(self.upstream, 'addr') else 'unknown'
+            logger.debug('Closing and releasing resources for upstream: %s', upstream_address)
+
+            if self.flags.enable_conn_pool and self.upstream_conn_pool:
+                try:
+                    # 检查连接是否仍然有效，如果无效则不归还到池
+                    if self._is_connection_valid(self.upstream):
+                        with self.lock:
+                            self.upstream_conn_pool.release(self.upstream)
+                        logger.debug('Connection to %s returned to pool', upstream_address)
+                    else:
+                        logger.debug('Closing stale connection instead of returning to pool: %s', upstream_address)
+                        try:
+                            self.upstream.close()
+                        except Exception as e:
+                            logger.warning('Error closing stale connection %s: %s', upstream_address, str(e))
+                            record_exception('stale_connection_close_error', {
+                                'upstream_address': upstream_address,
+                                'error': str(e)
+                            })
+                except Exception as e:
+                    logger.error('Error managing connection pool for %s: %s', upstream_address, str(e))
+                    logger.debug('Exception details: %s', traceback.format_exc())
+                    record_exception('connection_pool_error', {
+                        'upstream_address': upstream_address,
+                        'error': str(e),
+                        'traceback': traceback.format_exc()
+                    })
+                    # 连接池操作失败时，尝试直接关闭连接
+                    try:
+                        self.upstream.close()
+                    except Exception:
+                        pass
+            else:
+                try:
+                    self.upstream.close()
+                    logger.debug('Directly closed upstream connection: %s', upstream_address)
+                except Exception as e:
+                    logger.warning('Error closing upstream connection %s: %s', upstream_address, str(e))
+                    record_exception('upstream_close_error', {
+                        'upstream_address': upstream_address,
+                        'error': str(e)
+                    })
+
+            # 确保资源被正确清理
             self.upstream = None
-        return True
+            logger.debug('Successfully closed and released resources for upstream: %s', upstream_address)
+            return True
+            
+        except Exception as e:
+            logger.error('Error in _close_and_release: %s', str(e))
+            logger.debug('Exception details: %s', traceback.format_exc())
+            
+            # 收集上下文信息
+            client_address = self.client.addr if hasattr(self.client, 'addr') else 'unknown'
+            upstream_address = self.upstream.addr if (self.upstream and hasattr(self.upstream, 'addr')) else 'unknown'
+            
+            record_exception('close_and_release_error', {
+                'client_address': client_address,
+                'upstream_address': upstream_address,
+                'error': str(e),
+                'traceback': traceback.format_exc()
+            })
+            
+            # 尝试强制关闭客户端连接
+            try:
+                if self.client and hasattr(self.client, 'close'):
+                    self.client.close()
+                    logger.debug('Forcefully closed client connection: %s', client_address)
+            except Exception as client_close_error:
+                logger.warning('Error force-closing client connection %s: %s', client_address, str(client_close_error))
+                record_exception('client_force_close_error', {
+                    'client_address': client_address,
+                    'error': str(client_close_error)
+                })
+            
+            # 确保upstream引用被清除
+            try:
+                self.upstream = None
+            except Exception:
+                pass
+            
+            return True

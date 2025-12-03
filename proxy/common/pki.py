@@ -21,11 +21,13 @@ import argparse
 import tempfile
 import contextlib
 import subprocess
+import traceback
 from typing import List, Tuple, Optional, Generator
 
 from .utils import bytes_
 from .version import __version__
 from .constants import COMMA
+from .exception_monitor import record_exception
 
 
 logger = logging.getLogger(__name__)
@@ -63,15 +65,60 @@ def remove_passphrase(
         key_out_path: str,
         timeout: int = 10,
         openssl: str = 'openssl',
+        max_retries: int = 3,
 ) -> bool:
-    """Remove passphrase from a private key."""
-    command = [
-        openssl, 'rsa',
-        '-passin', 'pass:%s' % password,
-        '-in', key_in_path,
-        '-out', key_out_path,
-    ]
-    return run_openssl_command(command, timeout)
+    """Remove passphrase from a private key with retry logic."""
+    try:
+        # 确保目录存在
+        os.makedirs(os.path.dirname(key_out_path), exist_ok=True)
+        
+        # 验证输入文件存在
+        if not os.path.exists(key_in_path):
+            logger.error('Input key file not found: %s', key_in_path)
+            return False
+            
+        command = [
+            openssl, 'rsa',
+            '-passin', 'pass:%s' % password,
+            '-in', key_in_path,
+            '-out', key_out_path,
+        ]
+        
+        success = run_openssl_command(command, timeout, max_retries)
+        
+        if success:
+            logger.debug('Successfully removed passphrase from key: %s -> %s', key_in_path, key_out_path)
+            return True
+        else:
+            logger.error('Failed to remove passphrase from key: %s', key_in_path)
+            # 清理可能部分生成的文件
+            if os.path.exists(key_out_path):
+                try:
+                    os.unlink(key_out_path)
+                except Exception as e:
+                    logger.warning('Failed to clean up partial key file: %s - %s', key_out_path, str(e))
+            return False
+            
+    except Exception as e:
+        logger.error('Unexpected error removing passphrase: %s - %s', key_in_path, str(e))
+        logger.debug('Exception details: %s', traceback.format_exc())
+        
+        # 记录异常统计
+        record_exception('remove_passphrase_error', {
+            'key_in_path': key_in_path,
+            'key_out_path': key_out_path,
+            'error': str(e),
+            'traceback': traceback.format_exc()
+        })
+        
+        # 清理可能部分生成的文件
+        if os.path.exists(key_out_path):
+            try:
+                os.unlink(key_out_path)
+            except Exception as cleanup_e:
+                logger.warning('Failed to clean up key file: %s - %s', key_out_path, str(cleanup_e))
+        
+        return False
 
 
 def gen_private_key(
@@ -80,14 +127,54 @@ def gen_private_key(
         bits: int = 2048,
         timeout: int = 10,
         openssl: str = 'openssl',
+        max_retries: int = 3,
 ) -> bool:
-    """Generates a private key."""
-    command = [
-        openssl, 'genrsa', '-aes256',
-        '-passout', 'pass:%s' % password,
-        '-out', key_path, str(bits),
-    ]
-    return run_openssl_command(command, timeout)
+    """Generates a private key with retry logic."""
+    try:
+        # 确保目录存在
+        os.makedirs(os.path.dirname(key_path), exist_ok=True)
+        
+        command = [
+            openssl, 'genrsa', '-aes256',
+            '-passout', 'pass:%s' % password,
+            '-out', key_path, str(bits),
+        ]
+        
+        success = run_openssl_command(command, timeout, max_retries)
+        
+        if success:
+            logger.debug('Successfully generated private key: %s', key_path)
+            return True
+        else:
+            logger.error('Failed to generate private key: %s', key_path)
+            # 清理可能部分生成的文件
+            if os.path.exists(key_path):
+                try:
+                    os.unlink(key_path)
+                except Exception as e:
+                    logger.warning('Failed to clean up partial private key file: %s - %s', key_path, str(e))
+            return False
+            
+    except Exception as e:
+        logger.error('Unexpected error generating private key: %s - %s', key_path, str(e))
+        logger.debug('Exception details: %s', traceback.format_exc())
+        
+        # 记录异常统计
+        record_exception('gen_private_key_error', {
+            'key_path': key_path,
+            'bits': bits,
+            'error': str(e),
+            'traceback': traceback.format_exc()
+        })
+        
+        # 清理可能部分生成的文件
+        if os.path.exists(key_path):
+            try:
+                os.unlink(key_path)
+            except Exception as cleanup_e:
+                logger.warning('Failed to clean up private key file: %s - %s', key_path, str(cleanup_e))
+        
+        return False
 
 
 def gen_public_key(
@@ -100,21 +187,61 @@ def gen_public_key(
         validity_in_days: int = 365,
         timeout: int = 10,
         openssl: str = 'openssl',
+        max_retries: int = 3,
 ) -> bool:
-    """For a given private key, generates a corresponding public key."""
-    with ssl_config(alt_subj_names, extended_key_usage) as (config_path, has_extension):
-        command = [
-            openssl, 'req', '-new', '-x509', '-sha256',
-            '-days', str(validity_in_days), '-subj', subject,
-            '-passin', 'pass:%s' % private_key_password,
-            '-config', config_path,
-            '-key', private_key_path, '-out', public_key_path,
-        ]
-        if has_extension:
-            command.extend([
-                '-extensions', 'PROXY',
-            ])
-        return run_openssl_command(command, timeout)
+    """For a given private key, generates a corresponding public key with retry logic."""
+    try:
+        # 确保目录存在
+        os.makedirs(os.path.dirname(public_key_path), exist_ok=True)
+        
+        with ssl_config(alt_subj_names, extended_key_usage) as (config_path, has_extension):
+            command = [
+                openssl, 'req', '-new', '-x509', '-sha256',
+                '-days', str(validity_in_days), '-subj', subject,
+                '-passin', 'pass:%s' % private_key_password,
+                '-config', config_path,
+                '-key', private_key_path, '-out', public_key_path,
+            ]
+            if has_extension:
+                command.extend([
+                    '-extensions', 'PROXY',
+                ])
+            
+            success = run_openssl_command(command, timeout, max_retries)
+            
+            if success:
+                logger.debug('Successfully generated public key: %s', public_key_path)
+                return True
+            else:
+                logger.error('Failed to generate public key: %s', public_key_path)
+                # 清理可能部分生成的文件
+                if os.path.exists(public_key_path):
+                    try:
+                        os.unlink(public_key_path)
+                    except Exception as e:
+                        logger.warning('Failed to clean up partial public key file: %s - %s', public_key_path, str(e))
+                return False
+                
+    except Exception as e:
+        logger.error('Unexpected error generating public key: %s - %s', public_key_path, str(e))
+        logger.debug('Exception details: %s', traceback.format_exc())
+        
+        # 记录异常统计
+        record_exception('gen_public_key_error', {
+            'public_key_path': public_key_path,
+            'subject': subject,
+            'error': str(e),
+            'traceback': traceback.format_exc()
+        })
+        
+        # 清理可能部分生成的文件
+        if os.path.exists(public_key_path):
+            try:
+                os.unlink(public_key_path)
+            except Exception as cleanup_e:
+                logger.warning('Failed to clean up public key file: %s - %s', public_key_path, str(cleanup_e))
+        
+        return False
 
 
 def gen_csr(
@@ -124,15 +251,64 @@ def gen_csr(
         crt_path: str,
         timeout: int = 10,
         openssl: str = 'openssl',
+        max_retries: int = 3,
 ) -> bool:
-    """Generates a CSR based upon existing certificate and key file."""
-    command = [
-        openssl, 'x509', '-x509toreq',
-        '-passin', 'pass:%s' % password,
-        '-in', crt_path, '-signkey', key_path,
-        '-out', csr_path,
-    ]
-    return run_openssl_command(command, timeout)
+    """Generates a CSR based upon existing certificate and key file with retry logic."""
+    try:
+        # 确保目录存在
+        os.makedirs(os.path.dirname(csr_path), exist_ok=True)
+        
+        # 验证输入文件存在
+        if not os.path.exists(key_path):
+            logger.error('Key file not found: %s', key_path)
+            return False
+        if not os.path.exists(crt_path):
+            logger.error('Certificate file not found: %s', crt_path)
+            return False
+            
+        command = [
+            openssl, 'x509', '-x509toreq',
+            '-passin', 'pass:%s' % password,
+            '-in', crt_path, '-signkey', key_path,
+            '-out', csr_path,
+        ]
+        
+        success = run_openssl_command(command, timeout, max_retries)
+        
+        if success:
+            logger.debug('Successfully generated CSR: %s', csr_path)
+            return True
+        else:
+            logger.error('Failed to generate CSR: %s', csr_path)
+            # 清理可能部分生成的文件
+            if os.path.exists(csr_path):
+                try:
+                    os.unlink(csr_path)
+                except Exception as e:
+                    logger.warning('Failed to clean up partial CSR file: %s - %s', csr_path, str(e))
+            return False
+            
+    except Exception as e:
+        logger.error('Unexpected error generating CSR: %s - %s', csr_path, str(e))
+        logger.debug('Exception details: %s', traceback.format_exc())
+        
+        # 记录异常统计
+        record_exception('gen_csr_error', {
+            'csr_path': csr_path,
+            'key_path': key_path,
+            'crt_path': crt_path,
+            'error': str(e),
+            'traceback': traceback.format_exc()
+        })
+        
+        # 清理可能部分生成的文件
+        if os.path.exists(csr_path):
+            try:
+                os.unlink(csr_path)
+            except Exception as cleanup_e:
+                logger.warning('Failed to clean up CSR file: %s - %s', csr_path, str(cleanup_e))
+        
+        return False
 
 
 def sign_csr(
@@ -147,21 +323,74 @@ def sign_csr(
         validity_in_days: int = 365,
         timeout: int = 10,
         openssl: str = 'openssl',
+        max_retries: int = 3,
 ) -> bool:
-    """Sign a CSR using CA key and certificate."""
-    with ext_file(alt_subj_names, extended_key_usage) as extension_path:
-        command = [
-            openssl, 'x509', '-req', '-sha256',
-            '-CA', ca_crt_path,
-            '-CAkey', ca_key_path,
-            '-passin', 'pass:%s' % ca_key_password,
-            '-set_serial', serial,
-            '-days', str(validity_in_days),
-            '-extfile', extension_path,
-            '-in', csr_path,
-            '-out', crt_path,
-        ]
-        return run_openssl_command(command, timeout)
+    """Sign a CSR using CA key and certificate with retry logic."""
+    try:
+        # 确保目录存在
+        os.makedirs(os.path.dirname(crt_path), exist_ok=True)
+        
+        # 验证输入文件存在
+        if not os.path.exists(csr_path):
+            logger.error('CSR file not found: %s', csr_path)
+            return False
+        if not os.path.exists(ca_key_path):
+            logger.error('CA key file not found: %s', ca_key_path)
+            return False
+        if not os.path.exists(ca_crt_path):
+            logger.error('CA certificate file not found: %s', ca_crt_path)
+            return False
+            
+        with ext_file(alt_subj_names, extended_key_usage) as extension_path:
+            command = [
+                openssl, 'x509', '-req', '-sha256',
+                '-CA', ca_crt_path,
+                '-CAkey', ca_key_path,
+                '-passin', 'pass:%s' % ca_key_password,
+                '-set_serial', serial,
+                '-days', str(validity_in_days),
+                '-extfile', extension_path,
+                '-in', csr_path,
+                '-out', crt_path,
+            ]
+            
+            success = run_openssl_command(command, timeout, max_retries)
+            
+            if success:
+                logger.debug('Successfully signed CSR: %s -> %s', csr_path, crt_path)
+                return True
+            else:
+                logger.error('Failed to sign CSR: %s', csr_path)
+                # 清理可能部分生成的文件
+                if os.path.exists(crt_path):
+                    try:
+                        os.unlink(crt_path)
+                    except Exception as e:
+                        logger.warning('Failed to clean up partial signed certificate file: %s - %s', crt_path, str(e))
+                return False
+                
+    except Exception as e:
+        logger.error('Unexpected error signing CSR: %s - %s', csr_path, str(e))
+        logger.debug('Exception details: %s', traceback.format_exc())
+        
+        # 记录异常统计
+        record_exception('sign_csr_error', {
+            'csr_path': csr_path,
+            'crt_path': crt_path,
+            'ca_key_path': ca_key_path,
+            'ca_crt_path': ca_crt_path,
+            'error': str(e),
+            'traceback': traceback.format_exc()
+        })
+        
+        # 清理可能部分生成的文件
+        if os.path.exists(crt_path):
+            try:
+                os.unlink(crt_path)
+            except Exception as cleanup_e:
+                logger.warning('Failed to clean up signed certificate file: %s - %s', crt_path, str(cleanup_e))
+        
+        return False
 
 
 def get_ext_config(
@@ -226,14 +455,85 @@ def ssl_config(
     os.remove(config_path)
 
 
-def run_openssl_command(command: List[str], timeout: int) -> bool:
-    cmd = subprocess.Popen(
-        command,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-    )
-    cmd.communicate(timeout=timeout)
-    return cmd.returncode == 0
+def run_openssl_command(command: List[str], timeout: int, max_retries: int = 3, retry_delay: float = 0.5) -> bool:
+    """Run OpenSSL command with retry logic."""
+    for attempt in range(max_retries):
+        try:
+            cmd = subprocess.Popen(
+                command,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            stdout, stderr = cmd.communicate(timeout=timeout)
+            
+            if cmd.returncode == 0:
+                return True
+            
+            logger.warning(
+                'OpenSSL command failed (attempt %d/%d): %s',
+                attempt + 1, max_retries, ' '.join(command)
+            )
+            logger.debug('stdout: %s', stdout)
+            logger.debug('stderr: %s', stderr)
+            
+            # 记录异常统计
+            record_exception('openssl_command_failed', {
+                'command': ' '.join(command),
+                'returncode': cmd.returncode,
+                'stdout': stdout,
+                'stderr': stderr,
+                'attempt': attempt + 1,
+                'max_retries': max_retries
+            })
+            
+            # 如果不是最后一次尝试，等待后重试
+            if attempt < max_retries - 1:
+                time.sleep(retry_delay)
+                retry_delay *= 2  # 指数退避
+                
+        except subprocess.TimeoutExpired:
+            logger.warning(
+                'OpenSSL command timed out (attempt %d/%d): %s',
+                attempt + 1, max_retries, ' '.join(command)
+            )
+            cmd.kill()
+            cmd.communicate()  # 清理子进程
+            
+            # 记录异常统计
+            record_exception('openssl_command_timeout', {
+                'command': ' '.join(command),
+                'timeout': timeout,
+                'attempt': attempt + 1,
+                'max_retries': max_retries
+            })
+            
+            if attempt < max_retries - 1:
+                time.sleep(retry_delay)
+                retry_delay *= 2
+                
+        except Exception as e:
+            logger.error(
+                'Unexpected error running OpenSSL command (attempt %d/%d): %s - %s',
+                attempt + 1, max_retries, ' '.join(command), str(e)
+            )
+            logger.debug('Exception details: %s', traceback.format_exc())
+            
+            # 记录异常统计
+            record_exception('openssl_command_unexpected_error', {
+                'command': ' '.join(command),
+                'error': str(e),
+                'traceback': traceback.format_exc(),
+                'attempt': attempt + 1,
+                'max_retries': max_retries
+            })
+            
+            if attempt < max_retries - 1:
+                time.sleep(retry_delay)
+                retry_delay *= 2
+    
+    logger.error('OpenSSL command failed after %d attempts: %s', max_retries, ' '.join(command))
+    return False
 
 
 if __name__ == '__main__':

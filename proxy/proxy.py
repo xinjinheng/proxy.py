@@ -43,7 +43,10 @@ from .common.constants import (
     DEFAULT_LOG_FILE, DEFAULT_PID_FILE, DEFAULT_LOG_LEVEL, DEFAULT_BASIC_AUTH,
     DEFAULT_LOG_FORMAT, DEFAULT_WORK_KLASS, DEFAULT_OPEN_FILE_LIMIT,
     DEFAULT_ENABLE_DASHBOARD, DEFAULT_ENABLE_SSH_TUNNEL,
-    DEFAULT_SSH_LISTENER_KLASS,
+    DEFAULT_SSH_LISTENER_KLASS, DEFAULT_MAX_RETRIES, DEFAULT_CONNECT_TIMEOUT,
+    DEFAULT_READ_TIMEOUT, DEFAULT_WRITE_TIMEOUT, DEFAULT_SSL_HANDSHAKE_TIMEOUT,
+    DEFAULT_EXCEPTION_ALERT_THRESHOLD, DEFAULT_COMPONENT_HEALTH_CHECK_INTERVAL,
+    DEFAULT_CONNECTION_POOL_CLEANUP_INTERVAL, DEFAULT_ENABLE_AUTO_RECOVERY,
 )
 from .core.event.metrics import MetricsEventSubscriber
 from .http.parser.parser import HttpParser
@@ -176,6 +179,88 @@ flags.add_argument(
     help='Default: '
     + DEFAULT_SSH_LISTENER_KLASS
     + '.  An implementation of BaseSshTunnelListener',
+)
+
+# Exception handling and auto-recovery flags
+flags.add_argument(
+    '--max-retries',
+    type=int,
+    default=DEFAULT_MAX_RETRIES,
+    help='Default: {0}. Maximum number of retries for failed operations.'.format(
+        DEFAULT_MAX_RETRIES
+    ),
+)
+
+flags.add_argument(
+    '--connect-timeout',
+    type=float,
+    default=DEFAULT_CONNECT_TIMEOUT,
+    help='Default: {0}s. Timeout for establishing connections.'.format(
+        DEFAULT_CONNECT_TIMEOUT
+    ),
+)
+
+flags.add_argument(
+    '--read-timeout',
+    type=float,
+    default=DEFAULT_READ_TIMEOUT,
+    help='Default: {0}s. Timeout for reading data from connections.'.format(
+        DEFAULT_READ_TIMEOUT
+    ),
+)
+
+flags.add_argument(
+    '--write-timeout',
+    type=float,
+    default=DEFAULT_WRITE_TIMEOUT,
+    help='Default: {0}s. Timeout for writing data to connections.'.format(
+        DEFAULT_WRITE_TIMEOUT
+    ),
+)
+
+flags.add_argument(
+    '--ssl-handshake-timeout',
+    type=float,
+    default=DEFAULT_SSL_HANDSHAKE_TIMEOUT,
+    help='Default: {0}s. Timeout for SSL handshake operations.'.format(
+        DEFAULT_SSL_HANDSHAKE_TIMEOUT
+    ),
+)
+
+flags.add_argument(
+    '--exception-alert-threshold',
+    type=int,
+    default=DEFAULT_EXCEPTION_ALERT_THRESHOLD,
+    help='Default: {0}. Exception count threshold to trigger alert logs.'.format(
+        DEFAULT_EXCEPTION_ALERT_THRESHOLD
+    ),
+)
+
+flags.add_argument(
+    '--health-check-interval',
+    type=float,
+    default=DEFAULT_COMPONENT_HEALTH_CHECK_INTERVAL,
+    help='Default: {0}s. Interval for checking component health.'.format(
+        DEFAULT_COMPONENT_HEALTH_CHECK_INTERVAL
+    ),
+)
+
+flags.add_argument(
+    '--connection-pool-cleanup-interval',
+    type=float,
+    default=DEFAULT_CONNECTION_POOL_CLEANUP_INTERVAL,
+    help='Default: {0}s. Interval for cleaning up stale connections in pool.'.format(
+        DEFAULT_CONNECTION_POOL_CLEANUP_INTERVAL
+    ),
+)
+
+flags.add_argument(
+    '--enable-auto-recovery',
+    type=int,
+    default=int(DEFAULT_ENABLE_AUTO_RECOVERY),
+    help='Default: {0}. Enable automatic recovery of failed components.'.format(
+        1 if DEFAULT_ENABLE_AUTO_RECOVERY else 0
+    ),
 )
 
 
