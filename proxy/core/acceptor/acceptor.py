@@ -19,6 +19,7 @@ import selectors
 import threading
 import multiprocessing
 import multiprocessing.synchronize
+import traceback
 from typing import Dict, List, Tuple, Optional
 from multiprocessing import connection
 from multiprocessing.reduction import recv_handle
@@ -31,6 +32,7 @@ from ...common.types import HostPort
 from ...common.logger import Logger
 from ...common.backports import NonBlockingQueue
 from ...common.constants import DEFAULT_LOCAL_EXECUTOR
+from ...common.exception_monitor import record_exception
 
 
 logger = logging.getLogger(__name__)
@@ -119,38 +121,45 @@ class Acceptor(multiprocessing.Process):
                 except BlockingIOError:
                     # logger.info('blocking io error')
                     pass
+                except Exception as e:
+                    logger.error('Error accepting connection: %s', str(e))
+                    logger.debug('Exception details: %s', traceback.format_exc())
+                    record_exception('acceptor_accept_error', {
+                        'error': str(e),
+                        'traceback': traceback.format_exc()
+                    })
         return works
 
     def run_once(self) -> None:
         if self.selector is not None:
-            events = self.selector.select(timeout=1)
-            if len(events) == 0:
-                return
-            # locked = False
-            # try:
-            #     if self.lock.acquire(block=False):
-            #         locked = True
-            #         self.semaphore.release()
-            # finally:
-            #     if locked:
-            #         self.lock.release()
-            locked, works = False, []
             try:
-                # if not self.semaphore.acquire(False, None):
-                #     return
-                if self.lock.acquire(block=False):
-                    locked = True
-                    works = self.accept(events)
-            finally:
-                if locked:
-                    self.lock.release()
-            for work in works:
-                if self.flags.threadless and \
-                        self.flags.local_executor:
-                    assert self._local_work_queue
-                    self._local_work_queue.put(work)
-                else:
-                    self._work(*work)
+                events = self.selector.select(timeout=1)
+                if len(events) == 0:
+                    return
+                
+                locked, works = False, []
+                try:
+                    if self.lock.acquire(block=False):
+                        locked = True
+                        works = self.accept(events)
+                finally:
+                    if locked:
+                        self.lock.release()
+                
+                for work in works:
+                    if self.flags.threadless and \
+                            self.flags.local_executor:
+                        assert self._local_work_queue
+                        self._local_work_queue.put(work)
+                    else:
+                        self._work(*work)
+            except Exception as e:
+                logger.error('Error in Acceptor run_once: %s', str(e))
+                logger.debug('Exception details: %s', traceback.format_exc())
+                record_exception('acceptor_run_once_error', {
+                    'error': str(e),
+                    'traceback': traceback.format_exc()
+                })
 
     def run(self) -> None:
         Logger.setup(
@@ -167,87 +176,210 @@ class Acceptor(multiprocessing.Process):
                     fileno, selectors.EVENT_READ, fileno,
                 )
             while not self.running.is_set():
-                self.run_once()
+                try:
+                    self.run_once()
+                except Exception as e:
+                    logger.error('Unhandled exception in Acceptor run loop: %s', str(e))
+                    logger.debug('Exception details: %s', traceback.format_exc())
+                    record_exception('acceptor_run_loop_error', {
+                        'error': str(e),
+                        'traceback': traceback.format_exc()
+                    })
+                    # 短暂睡眠以防止异常风暴
+                    import time
+                    time.sleep(0.1)
         except KeyboardInterrupt:
             pass
+        except Exception as e:
+            logger.critical('Critical error in Acceptor run: %s', str(e))
+            logger.debug('Exception details: %s', traceback.format_exc())
+            record_exception('acceptor_critical_error', {
+                'error': str(e),
+                'traceback': traceback.format_exc()
+            })
         finally:
-            for fileno in self.socks:
-                self.selector.unregister(fileno)
-            if self.flags.threadless and self.flags.local_executor:
-                self._stop_local()
-            for fileno in self.socks:
-                self.socks[fileno].close()
-            self.socks.clear()
-            self.selector.close()
+            try:
+                if self.selector:
+                    for fileno in self.socks:
+                        try:
+                            self.selector.unregister(fileno)
+                        except Exception as e:
+                            logger.warning('Error unregistering selector for fileno %d: %s', fileno, str(e))
+            except Exception as e:
+                logger.warning('Error in selector cleanup: %s', str(e))
+                
+            try:
+                if self.flags.threadless and self.flags.local_executor:
+                    self._stop_local()
+            except Exception as e:
+                logger.warning('Error stopping local executor: %s', str(e))
+                
+            try:
+                for fileno in self.socks:
+                    try:
+                        self.socks[fileno].close()
+                    except Exception as e:
+                        logger.warning('Error closing socket %d: %s', fileno, str(e))
+                self.socks.clear()
+            except Exception as e:
+                logger.warning('Error in socket cleanup: %s', str(e))
+                
+            try:
+                if self.selector:
+                    self.selector.close()
+            except Exception as e:
+                logger.warning('Error closing selector: %s', str(e))
+                
             logger.debug('Acceptor#%d shutdown', self.idd)
 
     def _recv_and_setup_socks(self) -> None:
         # TODO: Use selector on fd_queue so that we can
         # dynamically accept from new fds.
-        for _ in range(self.fd_queue.recv()):
-            fileno = recv_handle(self.fd_queue)
-            sock = socket.socket(fileno=socket.dup(fileno))  # type: ignore[attr-defined]
-            self.socks[fileno] = sock
-        self.fd_queue.close()
+        try:
+            for _ in range(self.fd_queue.recv()):
+                fileno = recv_handle(self.fd_queue)
+                sock = socket.socket(fileno=socket.dup(fileno))  # type: ignore[attr-defined]
+                self.socks[fileno] = sock
+            self.fd_queue.close()
+        except Exception as e:
+            logger.error('Error receiving and setting up sockets: %s', str(e))
+            logger.debug('Exception details: %s', traceback.format_exc())
+            record_exception('acceptor_setup_socks_error', {
+                'error': str(e),
+                'traceback': traceback.format_exc()
+            })
+            raise
 
     def _start_local(self) -> None:
-        assert self.socks
-        self._local_work_queue = NonBlockingQueue()
-        self._local = LocalFdExecutor(
-            iid=self.idd,
-            work_queue=self._local_work_queue,
-            flags=self.flags,
-            event_queue=self.event_queue,
-        )
-        self._lthread = threading.Thread(target=self._local.run)
-        self._lthread.daemon = True
-        self._lthread.start()
+        try:
+            assert self.socks
+            self._local_work_queue = NonBlockingQueue()
+            self._local = LocalFdExecutor(
+                iid=self.idd,
+                work_queue=self._local_work_queue,
+                flags=self.flags,
+                event_queue=self.event_queue,
+            )
+            self._lthread = threading.Thread(target=self._local.run)
+            self._lthread.daemon = True
+            self._lthread.start()
+        except Exception as e:
+            logger.error('Error starting local executor: %s', str(e))
+            logger.debug('Exception details: %s', traceback.format_exc())
+            record_exception('acceptor_start_local_error', {
+                'error': str(e),
+                'traceback': traceback.format_exc()
+            })
+            raise
 
     def _stop_local(self) -> None:
-        if self._lthread is not None and \
-                self._local_work_queue is not None:
-            self._local_work_queue.put(False)
-            self._lthread.join()
+        try:
+            if self._lthread is not None and \
+                    self._local_work_queue is not None:
+                self._local_work_queue.put(False)
+                self._lthread.join(timeout=5.0)  # 添加超时防止无限等待
+                if self._lthread.is_alive():
+                    logger.warning('Local executor thread did not join within timeout')
+        except Exception as e:
+            logger.error('Error stopping local executor: %s', str(e))
+            logger.debug('Exception details: %s', traceback.format_exc())
+            record_exception('acceptor_stop_local_error', {
+                'error': str(e),
+                'traceback': traceback.format_exc()
+            })
 
     def _work(self, conn: socket.socket, addr: Optional[HostPort]) -> None:
-        self._total = self._total or 0
-        if self.flags.threadless:
-            # Index of worker to which this work should be dispatched
-            # Use round-robin strategy by default.
-            #
-            # By default all acceptors will start sending work to
-            # 1st workers.  To randomize, we offset index by idd.
-            index = (self._total + self.idd) % self.flags.num_workers
-            thread = threading.Thread(
-                target=delegate_work_to_pool,
-                args=(
-                    self.executor_pids[index],
-                    self.executor_queues[index],
-                    self.executor_locks[index],
-                    conn,
-                    addr,
-                    self.flags.unix_socket_path,
-                ),
-            )
-            thread.start()
-            # TODO: Move me into target method
-            logger.debug(   # pragma: no cover
+        try:
+            self._total = self._total or 0
+            if self.flags.threadless:
+                # Index of worker to which this work should be dispatched
+                # Use round-robin strategy by default.
+                #
+                # By default all acceptors will start sending work to
+                # 1st workers.  To randomize, we offset index by idd.
+                index = (self._total + self.idd) % self.flags.num_workers
+                thread = threading.Thread(
+                    target=self._safe_delegate_work,
+                    args=(
+                        self.executor_pids[index],
+                        self.executor_queues[index],
+                        self.executor_locks[index],
+                        conn,
+                        addr,
+                        self.flags.unix_socket_path,
+                        index,
+                    ),
+                )
+                thread.start()
+            else:
+                thread = threading.Thread(
+                    target=self._safe_start_threaded_work,
+                    args=(
+                        self.flags,
+                        conn,
+                        addr,
+                        self.event_queue,
+                        self.__class__.__qualname__,
+                    ),
+                )
+                thread.start()
+            self._total += 1
+        except Exception as e:
+            logger.error('Error starting work: %s', str(e))
+            logger.debug('Exception details: %s', traceback.format_exc())
+            record_exception('acceptor_start_work_error', {
+                'error': str(e),
+                'traceback': traceback.format_exc(),
+                'client_addr': str(addr)
+            })
+            # 确保连接被关闭
+            try:
+                conn.close()
+            except Exception:
+                pass
+    def _safe_delegate_work(self, *args) -> None:
+        """安全地委托工作到线程池，隔离异常"""
+        try:
+            delegate_work_to_pool(*args[:-1])  # 移除最后一个参数(index)
+            index = args[-1]
+            logger.debug(
                 'Dispatched work#{0}.{1}.{2} to worker#{3}'.format(
-                    conn.fileno(), self.idd, self._total, index,
+                    args[3].fileno(), self.idd, self._total, index,
                 ),
             )
-        else:
-            _, thread = start_threaded_work(
-                self.flags,
-                conn,
-                addr,
-                event_queue=self.event_queue,
-                publisher_id=self.__class__.__qualname__,
-            )
-            # TODO: Move me into target method
-            logger.debug(   # pragma: no cover
+        except Exception as e:
+            logger.error('Error delegating work to pool: %s', str(e))
+            logger.debug('Exception details: %s', traceback.format_exc())
+            record_exception('acceptor_delegate_work_error', {
+                'error': str(e),
+                'traceback': traceback.format_exc(),
+                'worker_index': args[-1],
+                'client_addr': str(args[4])
+            })
+            # 确保连接被关闭
+            try:
+                args[3].close()
+            except Exception:
+                pass
+    def _safe_start_threaded_work(self, *args) -> None:
+        """安全地启动线程工作，隔离异常"""
+        try:
+            _, thread = start_threaded_work(*args)
+            logger.debug(
                 'Started work#{0}.{1}.{2} in thread#{3}'.format(
-                    conn.fileno(), self.idd, self._total, thread.ident,
+                    args[1].fileno(), self.idd, self._total, thread.ident,
                 ),
             )
-        self._total += 1
+        except Exception as e:
+            logger.error('Error starting threaded work: %s', str(e))
+            logger.debug('Exception details: %s', traceback.format_exc())
+            record_exception('acceptor_start_threaded_work_error', {
+                'error': str(e),
+                'traceback': traceback.format_exc(),
+                'client_addr': str(args[2])
+            })
+            # 确保连接被关闭
+            try:
+                args[1].close()
+            except Exception:
+                pass
