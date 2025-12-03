@@ -44,6 +44,24 @@ from .common.constants import (
     DEFAULT_LOG_FORMAT, DEFAULT_WORK_KLASS, DEFAULT_OPEN_FILE_LIMIT,
     DEFAULT_ENABLE_DASHBOARD, DEFAULT_ENABLE_SSH_TUNNEL,
     DEFAULT_SSH_LISTENER_KLASS,
+    DEFAULT_MAX_RETRIES, DEFAULT_EXPONENTIAL_BACKOFF_BASE, DEFAULT_EXPONENTIAL_BACKOFF_MAX,
+    DEFAULT_EXCEPTION_ALERT_THRESHOLD, DEFAULT_CONNECTION_CLEANUP_INTERVAL,
+    DEFAULT_CONNECTION_ESTABLISHMENT_TIMEOUT, DEFAULT_DATA_READ_TIMEOUT,
+    DEFAULT_DATA_WRITE_TIMEOUT, DEFAULT_SSL_HANDSHAKE_TIMEOUT,
+    DEFAULT_CONNECTION_IDLE_TIMEOUT, DEFAULT_ENABLE_AUTO_RECOVERY,
+    DEFAULT_ENABLE_HEALTH_CHECK, DEFAULT_HEALTH_CHECK_INTERVAL,
+    DEFAULT_HEALTH_CHECK_TIMEOUT, DEFAULT_MAX_RESTART_ATTEMPTS,
+    DEFAULT_CERTIFICATE_RETRY_DELAY, DEFAULT_MAX_CERTIFICATE_RETRIES,
+    DEFAULT_ENABLE_BACKUP_CERTIFICATE, DEFAULT_CONNECTION_POOL_CLEANUP_INTERVAL,
+    DEFAULT_CONNECTION_POOL_MAX_IDLE_TIME, DEFAULT_LOG_EXCEPTION_STACKTRACE,
+    DEFAULT_LOG_EXCEPTION_CONTEXT, DEFAULT_ENABLE_CONNECTION_TIMEOUTS,
+    DEFAULT_ENABLE_SSL_HANDSHAKE_TIMEOUT, DEFAULT_ENABLE_IDLE_CONNECTION_CLEANUP,
+    DEFAULT_ENABLE_CONNECTION_POOL_CLEANUP, DEFAULT_EXCEPTION_STATISTICS_INTERVAL,
+    DEFAULT_EXCEPTION_STATISTICS_RETENTION,
+)
+from .common.exception_handling import (
+    ExceptionHandlingConfig, ExceptionStatistics, handle_exceptions,
+    exponential_backoff, health_check, auto_recover,
 )
 from .core.event.metrics import MetricsEventSubscriber
 from .http.parser.parser import HttpParser
@@ -178,6 +196,203 @@ flags.add_argument(
     + '.  An implementation of BaseSshTunnelListener',
 )
 
+# Exception handling flags
+flags.add_argument(
+    '--max-retries',
+    type=int,
+    default=DEFAULT_MAX_RETRIES,
+    help='Default: %(default)s. Maximum number of retries for failed operations.',
+)
+
+flags.add_argument(
+    '--exponential-backoff-base',
+    type=float,
+    default=DEFAULT_EXPONENTIAL_BACKOFF_BASE,
+    help='Default: %(default)s. Base for exponential backoff retries.',
+)
+
+flags.add_argument(
+    '--exponential-backoff-max',
+    type=float,
+    default=DEFAULT_EXPONENTIAL_BACKOFF_MAX,
+    help='Default: %(default)s. Maximum backoff time in seconds.',
+)
+
+flags.add_argument(
+    '--exception-alert-threshold',
+    type=int,
+    default=DEFAULT_EXCEPTION_ALERT_THRESHOLD,
+    help='Default: %(default)s. Exception count threshold to trigger alerts.',
+)
+
+flags.add_argument(
+    '--connection-cleanup-interval',
+    type=float,
+    default=DEFAULT_CONNECTION_CLEANUP_INTERVAL,
+    help='Default: %(default)s. Interval in seconds for cleaning up idle connections.',
+)
+
+flags.add_argument(
+    '--connection-establishment-timeout',
+    type=float,
+    default=DEFAULT_CONNECTION_ESTABLISHMENT_TIMEOUT,
+    help='Default: %(default)s. Timeout in seconds for connection establishment.',
+)
+
+flags.add_argument(
+    '--data-read-timeout',
+    type=float,
+    default=DEFAULT_DATA_READ_TIMEOUT,
+    help='Default: %(default)s. Timeout in seconds for data read operations.',
+)
+
+flags.add_argument(
+    '--data-write-timeout',
+    type=float,
+    default=DEFAULT_DATA_WRITE_TIMEOUT,
+    help='Default: %(default)s. Timeout in seconds for data write operations.',
+)
+
+flags.add_argument(
+    '--ssl-handshake-timeout',
+    type=float,
+    default=DEFAULT_SSL_HANDSHAKE_TIMEOUT,
+    help='Default: %(default)s. Timeout in seconds for SSL handshake.',
+)
+
+flags.add_argument(
+    '--connection-idle-timeout',
+    type=float,
+    default=DEFAULT_CONNECTION_IDLE_TIMEOUT,
+    help='Default: %(default)s. Timeout in seconds for idle connections.',
+)
+
+flags.add_argument(
+    '--enable-auto-recovery',
+    action='store_true',
+    default=DEFAULT_ENABLE_AUTO_RECOVERY,
+    help='Default: %(default)s. Enable automatic recovery of failed components.',
+)
+
+flags.add_argument(
+    '--enable-health-check',
+    action='store_true',
+    default=DEFAULT_ENABLE_HEALTH_CHECK,
+    help='Default: %(default)s. Enable periodic health checks.',
+)
+
+flags.add_argument(
+    '--health-check-interval',
+    type=float,
+    default=DEFAULT_HEALTH_CHECK_INTERVAL,
+    help='Default: %(default)s. Interval in seconds for health checks.',
+)
+
+flags.add_argument(
+    '--health-check-timeout',
+    type=float,
+    default=DEFAULT_HEALTH_CHECK_TIMEOUT,
+    help='Default: %(default)s. Timeout in seconds for health check operations.',
+)
+
+flags.add_argument(
+    '--max-restart-attempts',
+    type=int,
+    default=DEFAULT_MAX_RESTART_ATTEMPTS,
+    help='Default: %(default)s. Maximum number of restart attempts for failed components.',
+)
+
+flags.add_argument(
+    '--certificate-retry-delay',
+    type=float,
+    default=DEFAULT_CERTIFICATE_RETRY_DELAY,
+    help='Default: %(default)s. Delay in seconds before retrying certificate generation.',
+)
+
+flags.add_argument(
+    '--max-certificate-retries',
+    type=int,
+    default=DEFAULT_MAX_CERTIFICATE_RETRIES,
+    help='Default: %(default)s. Maximum number of retries for certificate generation.',
+)
+
+flags.add_argument(
+    '--enable-backup-certificate',
+    action='store_true',
+    default=DEFAULT_ENABLE_BACKUP_CERTIFICATE,
+    help='Default: %(default)s. Enable use of backup certificate when primary fails.',
+)
+
+flags.add_argument(
+    '--connection-pool-cleanup-interval',
+    type=float,
+    default=DEFAULT_CONNECTION_POOL_CLEANUP_INTERVAL,
+    help='Default: %(default)s. Interval in seconds for cleaning up connection pool.',
+)
+
+flags.add_argument(
+    '--connection-pool-max-idle-time',
+    type=float,
+    default=DEFAULT_CONNECTION_POOL_MAX_IDLE_TIME,
+    help='Default: %(default)s. Maximum idle time in seconds for connection pool entries.',
+)
+
+flags.add_argument(
+    '--log-exception-stacktrace',
+    action='store_true',
+    default=DEFAULT_LOG_EXCEPTION_STACKTRACE,
+    help='Default: %(default)s. Log exception stacktraces.',
+)
+
+flags.add_argument(
+    '--log-exception-context',
+    action='store_true',
+    default=DEFAULT_LOG_EXCEPTION_CONTEXT,
+    help='Default: %(default)s. Log exception context information.',
+)
+
+flags.add_argument(
+    '--enable-connection-timeouts',
+    action='store_true',
+    default=DEFAULT_ENABLE_CONNECTION_TIMEOUTS,
+    help='Default: %(default)s. Enable connection timeouts.',
+)
+
+flags.add_argument(
+    '--enable-ssl-handshake-timeout',
+    action='store_true',
+    default=DEFAULT_ENABLE_SSL_HANDSHAKE_TIMEOUT,
+    help='Default: %(default)s. Enable SSL handshake timeout.',
+)
+
+flags.add_argument(
+    '--enable-idle-connection-cleanup',
+    action='store_true',
+    default=DEFAULT_ENABLE_IDLE_CONNECTION_CLEANUP,
+    help='Default: %(default)s. Enable idle connection cleanup.',
+)
+
+flags.add_argument(
+    '--enable-connection-pool-cleanup',
+    action='store_true',
+    default=DEFAULT_ENABLE_CONNECTION_POOL_CLEANUP,
+    help='Default: %(default)s. Enable connection pool cleanup.',
+)
+
+flags.add_argument(
+    '--exception-statistics-interval',
+    type=float,
+    default=DEFAULT_EXCEPTION_STATISTICS_INTERVAL,
+    help='Default: %(default)s. Interval in seconds for reporting exception statistics.',
+)
+
+flags.add_argument(
+    '--exception-statistics-retention',
+    type=float,
+    default=DEFAULT_EXCEPTION_STATISTICS_RETENTION,
+    help='Default: %(default)s. Retention time in seconds for exception statistics.',
+)
+
 
 class Proxy:
     """Proxy is a context manager to control proxy.py library core.
@@ -209,6 +424,38 @@ class Proxy:
         self.event_manager: Optional[EventManager] = None
         self.ssh_tunnel_listener: Optional[BaseSshTunnelListener] = None
         self.metrics_subscriber: Optional[MetricsEventSubscriber] = None
+        # Exception handling attributes
+        self.exception_config = ExceptionHandlingConfig(
+            max_retries=self.flags.max_retries,
+            exponential_backoff_base=self.flags.exponential_backoff_base,
+            exponential_backoff_max=self.flags.exponential_backoff_max,
+            exception_alert_threshold=self.flags.exception_alert_threshold,
+            connection_cleanup_interval=self.flags.connection_cleanup_interval,
+            connection_establishment_timeout=self.flags.connection_establishment_timeout,
+            data_read_timeout=self.flags.data_read_timeout,
+            data_write_timeout=self.flags.data_write_timeout,
+            ssl_handshake_timeout=self.flags.ssl_handshake_timeout,
+            connection_idle_timeout=self.flags.connection_idle_timeout,
+            enable_auto_recovery=self.flags.enable_auto_recovery,
+            enable_health_check=self.flags.enable_health_check,
+            health_check_interval=self.flags.health_check_interval,
+            health_check_timeout=self.flags.health_check_timeout,
+            max_restart_attempts=self.flags.max_restart_attempts,
+            certificate_retry_delay=self.flags.certificate_retry_delay,
+            max_certificate_retries=self.flags.max_certificate_retries,
+            enable_backup_certificate=self.flags.enable_backup_certificate,
+            connection_pool_cleanup_interval=self.flags.connection_pool_cleanup_interval,
+            connection_pool_max_idle_time=self.flags.connection_pool_max_idle_time,
+            log_exception_stacktrace=self.flags.log_exception_stacktrace,
+            log_exception_context=self.flags.log_exception_context,
+            enable_connection_timeouts=self.flags.enable_connection_timeouts,
+            enable_ssl_handshake_timeout=self.flags.enable_ssl_handshake_timeout,
+            enable_idle_connection_cleanup=self.flags.enable_idle_connection_cleanup,
+            enable_connection_pool_cleanup=self.flags.enable_connection_pool_cleanup,
+            exception_statistics_interval=self.flags.exception_statistics_interval,
+            exception_statistics_retention=self.flags.exception_statistics_retention,
+        )
+        self.exception_statistics = ExceptionStatistics()
 
     def __enter__(self) -> 'Proxy':
         self.setup()
@@ -295,6 +542,8 @@ class Proxy:
                 self.flags.metrics_lock,
             )
             self.metrics_subscriber.setup()
+        # Setup exception handling and auto recovery
+        self._setup_exception_handling()
         # TODO: May be close listener fd as we don't need it now
         if threading.current_thread() == threading.main_thread():
             self._register_signals()
@@ -386,6 +635,134 @@ class Proxy:
 
     def _handle_siginfo(self, _signum: int, _frame: Any) -> None:
         pprint.pprint(self.flags.__dict__)  # pragma: no cover
+
+    def _setup_exception_handling(self) -> None:
+        """Setup exception handling and auto recovery mechanisms."""
+        logger.info('Setting up exception handling and auto recovery mechanisms')
+        
+        # Start health check thread if enabled
+        if self.exception_config.enable_health_check:
+            health_check_thread = threading.Thread(
+                target=self._run_health_check,
+                daemon=True,
+                name='health-check-thread'
+            )
+            health_check_thread.start()
+            logger.info('Health check thread started')
+        
+        # Start exception statistics thread if enabled
+        if self.exception_config.exception_statistics_interval > 0:
+            stats_thread = threading.Thread(
+                target=self._run_exception_statistics,
+                daemon=True,
+                name='exception-stats-thread'
+            )
+            stats_thread.start()
+            logger.info('Exception statistics thread started')
+        
+        # Start connection cleanup thread if enabled
+        if self.exception_config.enable_idle_connection_cleanup:
+            cleanup_thread = threading.Thread(
+                target=self._run_connection_cleanup,
+                daemon=True,
+                name='connection-cleanup-thread'
+            )
+            cleanup_thread.start()
+            logger.info('Connection cleanup thread started')
+        
+        logger.info('Exception handling and auto recovery mechanisms setup complete')
+
+    def _run_health_check(self) -> None:
+        """Run periodic health checks on critical components."""
+        while True:
+            try:
+                # Check listeners
+                if self.listeners:
+                    for listener in self.listeners.pool:
+                        health_check(
+                            listener,
+                            self.exception_config.health_check_timeout,
+                            self.exception_statistics,
+                            self.exception_config
+                        )
+                
+                # Check executors
+                if self.executors:
+                    health_check(
+                        self.executors,
+                        self.exception_config.health_check_timeout,
+                        self.exception_statistics,
+                        self.exception_config
+                    )
+                
+                # Check acceptors
+                if self.acceptors:
+                    health_check(
+                        self.acceptors,
+                        self.exception_config.health_check_timeout,
+                        self.exception_statistics,
+                        self.exception_config
+                    )
+                
+                # Check SSH tunnel listener
+                if self.ssh_tunnel_listener:
+                    health_check(
+                        self.ssh_tunnel_listener,
+                        self.exception_config.health_check_timeout,
+                        self.exception_statistics,
+                        self.exception_config
+                    )
+                
+                time.sleep(self.exception_config.health_check_interval)
+                
+            except Exception as e:
+                self.exception_statistics.record_exception(type(e).__name__)
+                logger.error(f'Health check failed: {e}', exc_info=True)
+                time.sleep(self.exception_config.health_check_interval)
+
+    def _run_exception_statistics(self) -> None:
+        """Run periodic exception statistics reporting."""
+        while True:
+            try:
+                # Report exception statistics
+                stats = self.exception_statistics.get_statistics()
+                if stats:
+                    logger.info(f'Exception statistics: {stats}')
+                
+                # Clean up old statistics
+                self.exception_statistics.cleanup_old_statistics(
+                    self.exception_config.exception_statistics_retention
+                )
+                
+                time.sleep(self.exception_config.exception_statistics_interval)
+                
+            except Exception as e:
+                self.exception_statistics.record_exception(type(e).__name__)
+                logger.error(f'Exception statistics reporting failed: {e}', exc_info=True)
+                time.sleep(self.exception_config.exception_statistics_interval)
+
+    def _run_connection_cleanup(self) -> None:
+        """Run periodic connection cleanup."""
+        while True:
+            try:
+                # Clean up idle connections
+                if self.executors:
+                    self.executors.cleanup_idle_connections(
+                        self.exception_config.connection_idle_timeout
+                    )
+                
+                # Clean up connection pool
+                if self.acceptors:
+                    self.acceptors.cleanup_connection_pool(
+                        self.exception_config.connection_pool_max_idle_time
+                    )
+                
+                time.sleep(self.exception_config.connection_cleanup_interval)
+                
+            except Exception as e:
+                self.exception_statistics.record_exception(type(e).__name__)
+                logger.error(f'Connection cleanup failed: {e}', exc_info=True)
+                time.sleep(self.exception_config.connection_cleanup_interval)
 
 
 def sleep_loop(p: Optional[Proxy] = None) -> None:
