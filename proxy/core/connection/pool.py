@@ -139,12 +139,27 @@ class UpstreamConnectionPool(Work[TcpServerConnection]):
         When pool is the owner of connection, we don't expect a read event from upstream
         server.  A read event means either upstream closed the connection or connection
         has somehow reached an illegal state e.g. upstream sending data for previous
-        connection acquisition lifecycle."""
+        connection acquisition lifecycle.
+        
+        Also checks for idle timeout connections and removes them.
+        """
+        # Remove connections with read events (closed by upstream)
         for fileno in readables:
             if TYPE_CHECKING:   # pragma: no cover
                 assert isinstance(fileno, int)
             logger.debug('Upstream fd#{0} is read ready'.format(fileno))
             self._remove(fileno)
+        
+        # Remove idle timed out connections
+        idle_filenos = []
+        for fileno, conn in self.connections.items():
+            if conn.is_idle_timed_out():
+                idle_filenos.append(fileno)
+                logger.debug('Upstream fd#{0} has been idle for too long'.format(fileno))
+        
+        for fileno in idle_filenos:
+            self._remove(fileno)
+        
         return False
 
     def add(self, addr: HostPort) -> TcpServerConnection:

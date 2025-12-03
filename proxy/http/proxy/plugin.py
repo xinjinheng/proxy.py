@@ -67,7 +67,12 @@ class HttpProxyBasePlugin(
         Return None to use default source address
         Return 2-tuple representing (host, port) to use as source address
         """
-        return None, None
+        try:
+            return None, None
+        except Exception as e:
+            from ...common.logger import logger
+            logger.error('DNS resolution failed for host %s:%d: %s' % (host, port, str(e)))
+            raise
 
     # No longer abstract since 2.4.0
     #
@@ -81,7 +86,12 @@ class HttpProxyBasePlugin(
         If None is returned, upstream connection won't be established.
 
         Raise HttpRequestRejected or HttpProtocolException directly to drop the connection."""
-        return request  # pragma: no cover
+        try:
+            return request  # pragma: no cover
+        except Exception as e:
+            from ...common.logger import logger
+            logger.error('Error in before_upstream_connection: %s' % str(e))
+            raise
 
     # Since 3.4.0
     #
@@ -100,7 +110,12 @@ class HttpProxyBasePlugin(
         Raise HttpRequestRejected to tear down the connection
         Return None to drop the connection
         """
-        return raw  # pragma: no cover
+        try:
+            return raw  # pragma: no cover
+        except Exception as e:
+            from ...common.logger import logger
+            logger.error('Error in handle_client_data: %s' % str(e))
+            raise
 
     # No longer abstract since 2.4.0
     #
@@ -122,7 +137,12 @@ class HttpProxyBasePlugin(
         Raise HttpRequestRejected or HttpProtocolException directly to
         tear down the connection with client.
         """
-        return request  # pragma: no cover
+        try:
+            return request  # pragma: no cover
+        except Exception as e:
+            from ...common.logger import logger
+            logger.error('Error in handle_client_request: %s' % str(e))
+            raise
 
     # No longer abstract since 2.4.0
     #
@@ -135,14 +155,24 @@ class HttpProxyBasePlugin(
 
         Return None if you don't want to sent this chunk to the client.
         """
-        return chunk  # pragma: no cover
+        try:
+            return chunk  # pragma: no cover
+        except Exception as e:
+            from ...common.logger import logger
+            logger.error('Error in handle_upstream_chunk: %s' % str(e))
+            raise
 
     # No longer abstract since 2.4.0
     #
     # @abstractmethod
     def on_upstream_connection_close(self) -> None:
         """Handler called right after upstream connection has been closed."""
-        pass  # pragma: no cover
+        try:
+            pass  # pragma: no cover
+        except Exception as e:
+            from ...common.logger import logger
+            logger.error('Error in on_upstream_connection_close: %s' % str(e))
+            raise
 
     def on_access_log(self, context: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         """Use this method to override default access log format (see
@@ -156,7 +186,12 @@ class HttpProxyBasePlugin(
         Returns Log context or None.  If plugin chooses to access log, they ideally
         must return None to prevent other plugin.on_access_log invocation.
         """
-        return context
+        try:
+            return context
+        except Exception as e:
+            from ...common.logger import logger
+            logger.error('Error in on_access_log: %s' % str(e))
+            raise
 
     def do_intercept(self, _request: HttpParser) -> bool:
         """By default returns True (only) when necessary flags
@@ -168,4 +203,9 @@ class HttpProxyBasePlugin(
         flags BUT only conditionally enable interception for
         certain requests.
         """
-        return tls_interception_enabled(self.flags)
+        try:
+            return tls_interception_enabled(self.flags)
+        except Exception as e:
+            from ...common.logger import logger
+            logger.error('Error in do_intercept: %s' % str(e))
+            raise

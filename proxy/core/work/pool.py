@@ -86,6 +86,10 @@ class ThreadlessPool:
         # FIXME: Instead of Any type must be the executor klass
         self._workers: List[Any] = []
         self._processes: List[multiprocessing.Process] = []
+        # Health check and auto-restart
+        self.health_check_interval = getattr(flags, 'health_check_interval', 10)
+        self.max_restart_attempts = getattr(flags, 'max_restart_attempts', 3)
+        self.restart_attempts: List[int] = [0] * flags.num_workers
 
     def __enter__(self) -> 'ThreadlessPool':
         self.setup()
@@ -93,6 +97,52 @@ class ThreadlessPool:
 
     def __exit__(self, *args: Any) -> None:
         self.shutdown()
+
+    def health_check(self) -> None:
+        """Perform health check on all threadless worker processes and restart any that have crashed."""
+        for i in range(len(self._processes)):
+            if not self._processes[i].is_alive():
+                logger.error('Threadless worker#%d has crashed. Restarting...' % i)
+                if self.restart_attempts[i] < self.max_restart_attempts:
+                    self.restart_attempts[i] += 1
+                    try:
+                        # Clean up old process and resources
+                        self._processes[i].join(timeout=1)
+                        if self._processes[i].is_alive():
+                            self._processes[i].terminate()
+                            self._processes[i].join(timeout=1)
+                        self.work_queues[i].close()
+                        
+                        # Start new threadless worker
+                        self.work_locks.append(multiprocessing.Lock())
+                        pipe = multiprocessing.Pipe()
+                        self.work_queues.append(pipe[0])
+                        w = self._executor_klass(
+                            iid=str(i),
+                            work_queue=pipe[1],
+                            flags=self.flags,
+                            event_queue=self.event_queue,
+                        )
+                        self._workers.append(w)
+                        p = multiprocessing.Process(target=w.run)
+                        self._processes.append(p)
+                        p.start()
+                        assert p.pid
+                        self.work_pids.append(p.pid)
+                        logger.debug('Restarted threadless#%d process#%d', i, p.pid)
+                        
+                        # Remove old worker and process from lists
+                        self._workers.pop(i)
+                        self._processes.pop(i)
+                        self.work_pids.pop(i)
+                        self.work_queues.pop(i)
+                        self.work_locks.pop(i)
+                        
+                        logger.info('Threadless worker#%d has been successfully restarted' % i)
+                    except Exception as e:
+                        logger.error('Failed to restart threadless worker#%d: %s' % (i, str(e)))
+                else:
+                    logger.error('Max restart attempts exceeded for threadless worker#%d. Giving up.' % i)
 
     def setup(self) -> None:
         """Setup threadless processes."""

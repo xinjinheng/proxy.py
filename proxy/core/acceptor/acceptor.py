@@ -210,44 +210,51 @@ class Acceptor(multiprocessing.Process):
             self._lthread.join()
 
     def _work(self, conn: socket.socket, addr: Optional[HostPort]) -> None:
-        self._total = self._total or 0
-        if self.flags.threadless:
-            # Index of worker to which this work should be dispatched
-            # Use round-robin strategy by default.
-            #
-            # By default all acceptors will start sending work to
-            # 1st workers.  To randomize, we offset index by idd.
-            index = (self._total + self.idd) % self.flags.num_workers
-            thread = threading.Thread(
-                target=delegate_work_to_pool,
-                args=(
-                    self.executor_pids[index],
-                    self.executor_queues[index],
-                    self.executor_locks[index],
+        try:
+            self._total = self._total or 0
+            if self.flags.threadless:
+                # Index of worker to which this work should be dispatched
+                # Use round-robin strategy by default.
+                #
+                # By default all acceptors will start sending work to
+                # 1st workers.  To randomize, we offset index by idd.
+                index = (self._total + self.idd) % self.flags.num_workers
+                thread = threading.Thread(
+                    target=delegate_work_to_pool,
+                    args=(
+                        self.executor_pids[index],
+                        self.executor_queues[index],
+                        self.executor_locks[index],
+                        conn,
+                        addr,
+                        self.flags.unix_socket_path,
+                    ),
+                )
+                thread.start()
+                # TODO: Move me into target method
+                logger.debug(   # pragma: no cover
+                    'Dispatched work#{0}.{1}.{2} to worker#{3}'.format(
+                        conn.fileno(), self.idd, self._total, index,
+                    ),
+                )
+            else:
+                _, thread = start_threaded_work(
+                    self.flags,
                     conn,
                     addr,
-                    self.flags.unix_socket_path,
-                ),
-            )
-            thread.start()
-            # TODO: Move me into target method
-            logger.debug(   # pragma: no cover
-                'Dispatched work#{0}.{1}.{2} to worker#{3}'.format(
-                    conn.fileno(), self.idd, self._total, index,
-                ),
-            )
-        else:
-            _, thread = start_threaded_work(
-                self.flags,
-                conn,
-                addr,
-                event_queue=self.event_queue,
-                publisher_id=self.__class__.__qualname__,
-            )
-            # TODO: Move me into target method
-            logger.debug(   # pragma: no cover
-                'Started work#{0}.{1}.{2} in thread#{3}'.format(
-                    conn.fileno(), self.idd, self._total, thread.ident,
-                ),
-            )
-        self._total += 1
+                    event_queue=self.event_queue,
+                    publisher_id=self.__class__.__qualname__,
+                )
+                # TODO: Move me into target method
+                logger.debug(   # pragma: no cover
+                    'Started work#{0}.{1}.{2} in thread#{3}'.format(
+                        conn.fileno(), self.idd, self._total, thread.ident,
+                    ),
+                )
+            self._total += 1
+        except Exception as e:
+            logger.error('Error processing work for connection %s: %s' % (conn.fileno(), str(e)))
+            try:
+                conn.close()
+            except Exception:
+                pass
